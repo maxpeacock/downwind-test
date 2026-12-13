@@ -62,7 +62,7 @@
   #help { bottom: 14px; left: 50%; transform: translateX(-50%); font-size: 12.5px; color: var(--dim); white-space: nowrap; padding: 8px 14px; }
   kbd { font: inherit; color: var(--text); background: rgba(255, 255, 255, 0.13); border-radius: 5px; padding: 1px 6px; margin: 0 2px 0 8px; }
   kbd:first-child { margin-left: 0; }
-  #fps { position: fixed; right: 16px; bottom: 14px; font-size: 11px; color: rgba(255, 255, 255, 0.5); font-variant-numeric: tabular-nums; }
+  #fps { position: fixed; right: 16px; bottom: 54px; font-size: 11px; color: rgba(255, 255, 255, 0.6); font-variant-numeric: tabular-nums; cursor: pointer; padding: 4px 6px; }
 
   @media (max-width: 820px) {
     #settings { width: 240px; } #settings:not([open]) { width: auto; }
@@ -178,7 +178,7 @@
   <div class="foils" id="foils"></div>
   <div id="sliders"></div>
   <div class="label"><span>Qualität</span><span id="qualityHint"></span></div>
-  <div class="foils three" id="quality"></div>
+  <div class="foils" id="quality"></div>
   <div class="toggles">
     <button id="btnOverlay" title="Taste H">Energie-Ansicht</button>
     <button id="btnAuto" title="Taste K">Autopilot</button>

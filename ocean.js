@@ -1,15 +1,20 @@
 // Darstellung von Meer und Himmel.
 // Das Meer ist ein rundes Netz um den Fahrer, innen fein und nach außen gröber.
-// Die Form kommt aus denselben Wellen wie die Physik. Die Beleuchtung wird je Bildpunkt
-// aus allen Wellen berechnet; was kleiner als ein Bildpunkt ist, geht in die Rauheit ein.
+// Die Form kommt aus denselben Wellen wie die Physik. Für die Beleuchtung braucht jeder Bildpunkt
+// die Neigung der Fläche aus allen Wellen. Damit das auch auf dem Handy schnell geht, ist die
+// Arbeit dreigeteilt:
+//  - lange Wellen: je Netzpunkt berechnet und über das Dreieck interpoliert,
+//  - mittlere Wellen, die das Netz an der Stelle nicht mehr auflöst: je Bildpunkt,
+//  - feine Wellen: einmal je Bild in eine kachelbare Textur gerechnet und von dort gelesen.
+// Was kleiner als ein Bildpunkt ist, geht in die Rauheit ein.
 
 import * as THREE from 'three';
-import { NS, NG, NT } from './waves.js';
+import { NS, NG, ND, TILE_A, TILE_B } from './waves.js';
 
 const MESH_SEGMENTS = 512;
 const MESH_A = 10;                       // Übergang von gleichmäßiger zu wachsender Maschenweite (m)
 const MESH_RADIUS = 6500;
-const NTRAIL = 24;                       // Stützpunkte des Kielwassers
+const NTRAIL = 20;                       // Stützpunkte des Kielwassers
 const MESH_FAR_K = 6500;                 // weit draußen wächst der Ringabstand mit r^2 (etwa ein Bildpunkt je Ring)
 
 const COMMON = /* glsl */ `
@@ -35,33 +40,84 @@ vec3 toScreen(vec3 x) {
 
 const OCEAN_VERT = /* glsl */ `
 #define NG ${NG}
-#define NT ${NT}
-uniform vec4 uWaveA[NT];
-uniform vec4 uWaveB[NT];
+uniform vec4 uWaveA[NG];
+uniform vec4 uWaveB[NG];
 uniform float uChop;
 attribute vec2 aSpacing; // Maschenweite radial und quer (m)
 varying vec2 vX0;
 varying vec3 vPos;
+varying vec2 vSlope; // Neigung aus den Wellen, die das Netz hier fein genug auflöst
+varying vec3 vJac;   // deren Anteil an der Stauchung der Fläche
+varying vec2 vAux;   // Maschenweite, vertikale Wassergeschwindigkeit
 
 void main() {
   vec2 x0 = position.xz;
   vec2 rHat = x0 / max(length(x0), 1e-4);
+  float sIso = max(aSpacing.x, aSpacing.y);
   vec3 d = vec3(0.0);
+  vec2 slope = vec2(0.0);
+  vec3 jac = vec3(0.0);
+  float wv = 0.0;
   for (int i = 0; i < NG; i++) {
     vec4 A = uWaveA[i];
     // Wellen, die in ihrer Laufrichtung kürzer als einige Maschen sind, lässt die Geometrie weg
     float pr = abs(dot(A.xy, rHat));
     float spacing = max(aSpacing.x * pr, aSpacing.y * sqrt(max(1.0 - pr * pr, 0.0)));
     float w = clamp(3.1415927 / (A.z * max(spacing, 1e-3)) - 1.0, 0.0, 1.0);
+    // Für die Neigung gilt eine strengere Grenze: voll ab zehn Maschen je Wellenlänge
+    float wn = clamp(1.2566371 / (A.z * sIso) - 1.0, 0.0, 1.0);
     float th = A.z * dot(A.xy, x0) + uWaveB[i].y;
+    float sn = sin(th), cs = cos(th);
     float a = A.w * w;
-    d.y += a * cos(th);
-    d.xz -= A.xy * (uChop * a * sin(th));
+    d.y += a * cs;
+    d.xz -= A.xy * (uChop * a * sn);
+    float W = A.z * A.w * wn;
+    slope -= A.xy * (W * sn);
+    jac += vec3(A.x * A.x, A.y * A.y, A.x * A.y) * (W * cs);
+    wv += A.w * uWaveB[i].x * sn * wn;
   }
   vec3 p = vec3(x0.x + d.x, d.y, x0.y + d.z);
   vX0 = x0;
   vPos = p;
+  vSlope = slope;
+  vJac = jac;
+  vAux = vec2(sIso, wv);
   gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+}
+`;
+
+// Feine Wellen in zwei kachelbare Felder rechnen: rg = Neigung aus Kachel A, ba = aus Kachel B.
+const BAKE_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+const BAKE_FRAG = /* glsl */ `
+#define ND ${ND}
+uniform vec4 uDetA[ND];
+uniform vec4 uDetB[ND];
+uniform vec2 uTile;
+uniform vec2 uTexel;   // Größe eines Texturpunkts in Metern, je Kachel
+uniform float uEncode; // 1 = in 8 Bit verpacken (Geräte ohne Gleitkomma-Texturen)
+varying vec2 vUv;
+void main() {
+  vec2 pA = vUv * uTile.x, pB = vUv * uTile.y;
+  vec2 sA = vec2(0.0), sB = vec2(0.0);
+  for (int i = 0; i < ND; i += 2) {
+    vec4 A = uDetA[i];
+    // Wellen unter zwei Texturpunkten je Wellenlänge kann die Textur nicht tragen
+    float wb = clamp(3.1415927 / (A.z * uTexel.x) - 1.0, 0.0, 1.0);
+    sA -= A.xy * (A.z * A.w * wb * sin(A.z * dot(A.xy, pA) + uDetB[i].w));
+  }
+  for (int i = 1; i < ND; i += 2) {
+    vec4 A = uDetA[i];
+    float wb = clamp(3.1415927 / (A.z * uTexel.y) - 1.0, 0.0, 1.0);
+    sB -= A.xy * (A.z * A.w * wb * sin(A.z * dot(A.xy, pB) + uDetB[i].w));
+  }
+  vec4 o = vec4(sA, sB);
+  gl_FragColor = uEncode > 0.5 ? o * 0.4 + 0.5 : o;
 }
 `;
 
@@ -69,9 +125,13 @@ const OCEAN_FRAG = /* glsl */ `
 #define NTRAIL ${NTRAIL}
 #define NS ${NS}
 #define NG ${NG}
-#define NT ${NT}
-uniform vec4 uWaveA[NT];
-uniform vec4 uWaveB[NT];
+uniform vec4 uWaveA[NG];
+uniform vec4 uWaveB[NG];
+uniform sampler2D uDetail;
+uniform vec2 uTile;
+uniform vec2 uOriginA;
+uniform vec2 uOriginB;
+uniform vec4 uDetailInfo; // Varianz der feinen Wellen, kürzeste und längste Wellenlänge, 8-Bit-Verpackung
 uniform float uChop;
 uniform float uBaseVar;
 uniform float uHs;
@@ -80,8 +140,12 @@ uniform float uFoam;
 uniform vec2 uOriginMod;
 uniform vec4 uShadow[4];
 uniform vec4 uTrail[NTRAIL]; // x, z, Stärke, Breite
+uniform vec3 uTrailBound;    // Mitte (x, z) und Radius zum Quadrat
 varying vec2 vX0;
 varying vec3 vPos;
+varying vec2 vSlope;
+varying vec3 vJac;
+varying vec2 vAux;
 ${COMMON}
 
 float hash(vec2 p) {
@@ -97,30 +161,47 @@ float vnoise(vec2 p) {
 
 void main() {
   vec2 gx = dFdx(vX0), gy = dFdy(vX0);
-  float yx = 0.0, yz = 0.0, jxx = 0.0, jzz = 0.0, jxz = 0.0, var = 0.0, wv = 0.0, jGeo = -1e9;
-  // Kleinste Ausdehnung des Bildpunkts auf dem Wasser: Wellen, die selbst dafür zu kurz sind,
-  // sind in jeder Richtung unsichtbar. Da die Windsee nach Wellenzahl sortiert ist, kann die
-  // Schleife dort enden; ihr Anteil geht über B.z in die Rauheit ein.
-  float sMin = abs(gx.x * gy.y - gx.y * gy.x) / max(sqrt(dot(gx, gx) + dot(gy, gy)), 1e-6);
-  for (int i = 0; i < NT; i++) {
+  float yx = vSlope.x, yz = vSlope.y, jxx = vJac.x, jzz = vJac.y, jxz = vJac.z, var = 0.0, wv = vAux.y;
+  float sIso = vAux.x;
+  // Größte und kleinste Ausdehnung des Bildpunkts auf dem Wasser. Wellen, die selbst für die kleinste
+  // zu kurz sind, sind in jeder Richtung unsichtbar. Da die Windsee nach Wellenzahl sortiert ist, kann
+  // die Schleife dort enden; ihr Anteil geht über B.z in die Rauheit ein.
+  float sMax = max(sqrt(dot(gx, gx) + dot(gy, gy)), 1e-6);
+  float sMin = abs(gx.x * gy.y - gx.y * gy.x) / sMax;
+  for (int i = 0; i < NG; i++) {
     vec4 A = uWaveA[i];
+    if (i >= NS && A.z * sMin > 2.43) { var += uWaveB[i].z; break; }
+    // Was das Netz hier schon fein genug auflöst, kommt interpoliert aus den Netzpunkten
+    float wn = clamp(1.2566371 / (A.z * sIso) - 1.0, 0.0, 1.0);
+    if (wn >= 1.0) continue;
     vec4 B = uWaveB[i];
-    if (i >= NS && A.z * sMin > 2.43) { var += B.z; break; }
-    if (i == NG) jGeo = jxx + jzz; // Stauchung nur aus den größeren Wellen, für die Schaumkronen
     // Phasenänderung über einen Bildpunkt, in Laufrichtung dieser Welle
     float dth = A.z * (abs(dot(gx, A.xy)) + abs(dot(gy, A.xy)));
     float w = clamp(1.0 - dth * dth * 0.17, 0.0, 1.0);
+    float W = A.z * A.w;
+    float part = 1.0 - wn;
+    // In ihrer Laufrichtung kleiner als ein Bildpunkt: nur Rauheit, keine Winkelfunktionen nötig
+    if (w <= 0.0) { var += W * W * 0.5 * part; continue; }
     float th = A.z * dot(A.xy, vX0) + B.y;
     float s = sin(th), c = cos(th);
-    float W = A.z * A.w;
-    float Ws = W * w * s, Wc = W * w * c;
+    float Ws = W * w * part * s, Wc = W * w * part * c;
     yx -= A.x * Ws; yz -= A.y * Ws;
     jxx += A.x * A.x * Wc; jzz += A.y * A.y * Wc; jxz += A.x * A.y * Wc;
-    var += (1.0 - w * w) * W * W * 0.5;
-    wv += A.w * B.x * s * w;
+    var += (1.0 - w * w) * W * W * 0.5 * part;
+    wv += A.w * B.x * s * w * part;
   }
-  if (jGeo < -1e8) jGeo = jxx + jzz;
-  float Jfoam = 1.0 - uChop * jGeo;
+  float Jfoam = 1.0 - uChop * (jxx + jzz); // Stauchung aus den größeren Wellen, für die Schaumkronen
+
+  // Feine Wellen aus der Textur. Die Verkleinerungsstufen der Textur glätten von selbst, was in der
+  // Ferne kleiner als ein Bildpunkt wird; dieser Anteil wird hier als Rauheit geschätzt.
+  vec4 dA = texture2D(uDetail, (vX0 + uOriginA) / uTile.x);
+  vec4 dB = texture2D(uDetail, (vX0 + uOriginB) / uTile.y);
+  vec2 fine = dA.rg + dB.ba;
+  if (uDetailInfo.w > 0.5) fine = (fine - 1.0) * 2.5;
+  yx += fine.x; yz += fine.y;
+  float foot = sqrt(sMin * sMax);
+  var += uDetailInfo.x * clamp(log2(2.0 * foot / uDetailInfo.y) / log2(uDetailInfo.z / uDetailInfo.y), 0.0, 1.0);
+
   float Jxx = 1.0 - uChop * jxx, Jzz = 1.0 - uChop * jzz, Jxz = -uChop * jxz;
   float J = Jxx * Jzz - Jxz * Jxz;
   vec3 n = normalize(vec3(yz * Jxz - Jzz * yx, max(J, 0.05), Jxz * yx - yz * Jxx));
@@ -169,7 +250,8 @@ void main() {
   foam *= smoothstep(2500.0, 600.0, dist);
   // Kielwasser: schmale Schaumspur hinter dem Mast, breiter wenn das Brett aufsetzt
   vec2 pw = vPos.xz;
-  if (dot(pw, pw) < 4900.0) {
+  vec2 toTrail = pw - uTrailBound.xy;
+  if (dot(toTrail, toTrail) < uTrailBound.z) {
     float wake = 0.0;
     for (int i = 0; i < NTRAIL - 1; i++) {
       vec4 ta = uTrail[i], tb = uTrail[i + 1];
@@ -290,8 +372,13 @@ export function createOcean(waves) {
   };
   const uniforms = {
     ...shared,
-    uWaveA: { value: waves.A },
-    uWaveB: { value: waves.B },
+    uWaveA: { value: waves.A.subarray(0, NG * 4) },
+    uWaveB: { value: waves.B.subarray(0, NG * 4) },
+    uDetail: { value: null },
+    uTile: { value: new THREE.Vector2(TILE_A, TILE_B) },
+    uOriginA: { value: new THREE.Vector2() },
+    uOriginB: { value: new THREE.Vector2() },
+    uDetailInfo: { value: new THREE.Vector4(0, 0.1, 1.2, 0) },
     uChop: { value: waves.chop },
     uBaseVar: { value: 0.015 },
     uHs: { value: 1 },
@@ -300,6 +387,7 @@ export function createOcean(waves) {
     uOriginMod: { value: new THREE.Vector2() },
     uShadow: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
     uTrail: { value: Array.from({ length: NTRAIL }, () => new THREE.Vector4()) },
+    uTrailBound: { value: new THREE.Vector3(0, 0, 0) },
   };
   const material = new THREE.ShaderMaterial({
     uniforms, vertexShader: OCEAN_VERT, fragmentShader: OCEAN_FRAG, side: THREE.DoubleSide,
@@ -315,9 +403,72 @@ export function createOcean(waves) {
   sky.frustumCulled = false;
   sky.renderOrder = -10;
 
+  // Textur der feinen Wellen
+  const bakeUniforms = {
+    uDetA: { value: waves.A.subarray(NG * 4) },
+    uDetB: { value: waves.B.subarray(NG * 4) },
+    uTile: uniforms.uTile,
+    uTexel: { value: new THREE.Vector2(1, 1) },
+    uEncode: { value: 0 },
+  };
+  let windVar = 0.01, lostVar = 0;
+  const refreshBaseVar = () => { uniforms.uBaseVar.value = windVar + lostVar; };
+  const bakeMat = new THREE.ShaderMaterial({ uniforms: bakeUniforms, vertexShader: BAKE_VERT, fragmentShader: BAKE_FRAG, depthTest: false, depthWrite: false });
+  const bakeScene = new THREE.Scene();
+  const bakeQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), bakeMat);
+  bakeQuad.frustumCulled = false;
+  bakeScene.add(bakeQuad);
+  const bakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  let target = null, detailRes = 0, floatTarget = true;
+
+  function setDetailRes(renderer, res) {
+    if (res === detailRes && target) return;
+    detailRes = res;
+    if (target) target.dispose();
+    const gl = renderer.getContext();
+    floatTarget = !!(gl.getExtension('EXT_color_buffer_half_float') || gl.getExtension('EXT_color_buffer_float'));
+    target = new THREE.WebGLRenderTarget(res, res, {
+      type: floatTarget ? THREE.HalfFloatType : THREE.UnsignedByteType, format: THREE.RGBAFormat,
+      wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping,
+      minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+      generateMipmaps: true, depthBuffer: false,
+    });
+    target.texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    uniforms.uDetail.value = target.texture;
+    bakeUniforms.uEncode.value = floatTarget ? 0 : 1;
+    bakeUniforms.uTexel.value.set(TILE_A / res, TILE_B / res);
+    updateDetailInfo();
+  }
+
+  // Kennwerte der feinen Wellen für die Rauheit: was die Textur trägt und was darunter liegt
+  function updateDetailInfo() {
+    if (!detailRes) return;
+    let kept = 0, lost = 0, lamMin = 10, lamMax = 0;
+    for (let j = 0; j < ND; j++) {
+      const i = NG + j, k = waves.k[i], lam = (Math.PI * 2) / k;
+      const texel = (j % 2 === 0 ? TILE_A : TILE_B) / detailRes;
+      const wb = Math.min(Math.max(Math.PI / (k * texel) - 1, 0), 1);
+      const v = 0.5 * (k * waves.amp[i]) ** 2;
+      kept += v * wb * wb; lost += v * (1 - wb * wb);
+      if (wb > 0.5) { lamMin = Math.min(lamMin, lam); lamMax = Math.max(lamMax, lam); }
+    }
+    lostVar = lost;
+    uniforms.uDetailInfo.value.set(kept, lamMin, Math.max(lamMax, lamMin * 2), floatTarget ? 0 : 1);
+    refreshBaseVar();
+  }
+
   let segments = MESH_SEGMENTS;
   return {
     mesh, sky, uniforms, sunDir, trailLength: NTRAIL,
+    setDetailRes,
+    // Je Bild vor dem Zeichnen: feine Wellen in die Textur rechnen
+    bake(renderer) {
+      if (!target) setDetailRes(renderer, 512);
+      const prev = renderer.getRenderTarget();
+      renderer.setRenderTarget(target);
+      renderer.render(bakeScene, bakeCam);
+      renderer.setRenderTarget(prev);
+    },
     // Feinheit des Netzes ändern (Anzahl der Segmente im Kreis)
     setDetail(m) {
       if (m === segments) return;
@@ -334,13 +485,18 @@ export function createOcean(waves) {
       waves.updatePhases(ox, oz, t);
       uniforms.uChop.value = waves.chop;
       uniforms.uOriginMod.value.set(((ox % 512) + 512) % 512, ((oz % 512) + 512) % 512);
+      uniforms.uOriginA.value.set(((ox % TILE_A) + TILE_A) % TILE_A, ((oz % TILE_A) + TILE_A) % TILE_A);
+      uniforms.uOriginB.value.set(((ox % TILE_B) + TILE_B) % TILE_B, ((oz % TILE_B) + TILE_B) % TILE_B);
       material.uniformsNeedUpdate = true;
+      bakeMat.uniformsNeedUpdate = true;
     },
     applyConditions() {
       const st = waves.stats;
       uniforms.uHs.value = st.hs;
       // Rauheit durch Wellen unterhalb der Auflösung, wächst mit dem Wind (grob nach Cox und Munk)
-      uniforms.uBaseVar.value = 0.002 + 0.0006 * st.windMs;
+      windVar = 0.002 + 0.0006 * st.windMs;
+      updateDetailInfo();
+      refreshBaseVar();
       // Schaumkronen: Bedeckung nach Monahan (1980), umgerechnet in eine Schwelle für die
       // Stauchung J der Fläche. J schwankt etwa normalverteilt um 1 mit chop * Steilheit.
       const cover = Math.min(3.84e-6 * Math.pow(st.windMs, 3.41), 0.2);

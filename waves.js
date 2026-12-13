@@ -17,6 +17,12 @@ const LAMBDA_GEO_MIN = 1.2;    // kürzeste Welle in der Geometrie (m)
 const LAMBDA_DETAIL_MIN = 0.06; // kürzeste Welle in der Beleuchtung (m)
 const LAMBDA_SMOOTH_MIN = 3.0; // kürzeste Welle, der der Fahrer in der Höhe folgt (m)
 
+// Die feinen Wellen werden je Bild in eine kachelbare Textur gerechnet. Damit sie an den Kachelrändern
+// nahtlos anschließen, passen ihre Wellenzahlen genau in die Kachel. Zwei Kachelgrößen im Wechsel,
+// damit sich das Muster nicht schon nach wenigen Metern wiederholt.
+export const TILE_A = 8.0;
+export const TILE_B = 5.5;
+
 function mulberry32(a) {
   return function () {
     a |= 0; a = (a + 0x6d2b79f5) | 0;
@@ -67,7 +73,7 @@ export class WaveField {
     this.amp = new Float64Array(NT);
     this.omega = new Float64Array(NT);
     this.phi = new Float64Array(NT);
-    // Für den Shader: A = (dx, dz, k, amp), B = (omega, phase, Restvarianz, 0)
+    // Für den Shader: A = (dx, dz, k, amp), B = (omega, Phase am Fahrer, Restvarianz, Phase am Weltursprung)
     this.A = new Float32Array(NT * 4);
     this.B = new Float32Array(NT * 4);
     this.chop = 0.8;
@@ -120,12 +126,18 @@ export class WaveField {
       const w = w0 + (w1 - w0) * (0.25 + 0.5 * jitter[NS + j]);
       setWind(NS + j, w, w1 - w0, zWind[j]);
     }
-    // Detail-Wellen
+    // Detail-Wellen, auf die Kachel gerundet (gerade Nummern Kachel A, ungerade Kachel B)
     const edgeD = (u) => wGeoMax * Math.pow(wDetMax / wGeoMax, u);
     for (let j = 0; j < ND; j++) {
       const w0 = edgeD(j / ND), w1 = edgeD((j + 1) / ND);
       const w = w0 + (w1 - w0) * (0.25 + 0.5 * jitter[NG + j]);
-      setWind(NG + j, w, w1 - w0, zDetail[j]);
+      const i = NG + j;
+      setWind(i, w, w1 - w0, zDetail[j]);
+      const unit = TWO_PI / (j % 2 === 0 ? TILE_A : TILE_B);
+      let nx = Math.round((this.k[i] * this.dx[i]) / unit), nz = Math.round((this.k[i] * this.dz[i]) / unit);
+      if (nx === 0 && nz === 0) nz = -1;
+      const kx = nx * unit, kz = nz * unit, k = Math.hypot(kx, kz);
+      this._setVector(i, kx / k, kz / k, k, Math.sqrt(G * k), this.amp[i]);
     }
 
     // --- Grundswell: schmalbandig in Frequenz und Richtung -----------------
@@ -152,9 +164,9 @@ export class WaveField {
       if (TWO_PI / this.k[i] < LAMBDA_SMOOTH_MIN) { this.nSmooth = i; break; }
     }
 
-    // Steilheitsvarianz aller Wellen ab Index i (für den Shader: was er weglässt, wird Rauheit)
+    // Steilheitsvarianz der Geometrie-Wellen ab Index i (für den Shader: was er weglässt, wird Rauheit)
     let tail = 0;
-    for (let i = NT - 1; i >= 0; i--) {
+    for (let i = NG - 1; i >= 0; i--) {
       const W = this.k[i] * this.amp[i];
       tail += 0.5 * W * W;
       this.B[i * 4 + 2] = tail;
@@ -187,14 +199,17 @@ export class WaveField {
   }
 
   _set(i, th, w, a) {
-    const k = (w * w) / G;
-    this.dx[i] = Math.sin(th);
-    this.dz[i] = -Math.cos(th);
+    this._setVector(i, Math.sin(th), -Math.cos(th), (w * w) / G, w, a);
+  }
+
+  _setVector(i, dx, dz, k, w, a) {
+    this.dx[i] = dx;
+    this.dz[i] = dz;
     this.k[i] = k;
     this.omega[i] = w;
     this.amp[i] = a;
-    this.A[i * 4] = this.dx[i];
-    this.A[i * 4 + 1] = this.dz[i];
+    this.A[i * 4] = dx;
+    this.A[i * 4 + 1] = dz;
     this.A[i * 4 + 2] = k;
     this.A[i * 4 + 3] = a;
     this.B[i * 4] = w;
@@ -207,6 +222,12 @@ export class WaveField {
       let p = this.k[i] * (this.dx[i] * ox + this.dz[i] * oz) - this.omega[i] * t + this.phi[i];
       p -= Math.floor(p / TWO_PI) * TWO_PI;
       this.B[i * 4 + 1] = p;
+      if (i >= NG) {
+        // Für die Kachel-Textur: Phase am Weltursprung
+        let pw = this.phi[i] - this.omega[i] * t;
+        pw -= Math.floor(pw / TWO_PI) * TWO_PI;
+        this.B[i * 4 + 3] = pw;
+      }
     }
   }
 

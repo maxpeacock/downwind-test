@@ -15,14 +15,22 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // --- Szene -----------------------------------------------------------------
 const canvas = $('view');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+// Berührung: per Abfrage oder Zusatz ?touch=1 in der Adresse (zum Ausprobieren am Rechner)
+const isTouch = window.matchMedia('(pointer: coarse)').matches || /[?&]touch=1/.test(location.search);
+document.body.classList.toggle('touch', isTouch);
+// Kantenglättung nur am Rechner: Handys haben dichte Bildschirme und brauchen die Rechenzeit anderswo
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !isTouch, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+// Qualitätsstufen: Auflösung (Faktor auf die Bildschirmpunkte), Feinheit des Netzes, Textur der feinen Wellen.
+// "Auto" passt die Auflösung laufend an, sodass die Bildrate hoch bleibt.
 const QUALITY = {
-  hoch: { name: 'Hoch', ratio: 1.5, segments: 512 },
-  mittel: { name: 'Mittel', ratio: 1.1, segments: 384 },
-  niedrig: { name: 'Niedrig', ratio: 0.8, segments: 256 },
+  auto: { name: 'Auto', ratio: isTouch ? 1.25 : 1.5, segments: isTouch ? 320 : 512, detail: isTouch ? 256 : 512 },
+  hoch: { name: 'Hoch', ratio: 1.5, segments: 512, detail: 512 },
+  mittel: { name: 'Mittel', ratio: 1.1, segments: 384, detail: 256 },
+  niedrig: { name: 'Niedrig', ratio: 0.8, segments: 256, detail: 256 },
 };
-let quality = 'hoch';
+let quality = 'auto';
+const auto = { ratio: QUALITY.auto.ratio, max: QUALITY.auto.ratio, low: 0, high: 0, check: 0, fpsBefore: 0, prevRatio: 0, noGain: 0, capped: false, lastRaise: -99 };
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(58, 1, 0.5, 30000);
 
@@ -110,9 +118,6 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 window.addEventListener('blur', () => keys.clear());
 
-// Berührung: per Abfrage oder Zusatz ?touch=1 in der Adresse (zum Ausprobieren am Rechner)
-const isTouch = window.matchMedia('(pointer: coarse)').matches || /[?&]touch=1/.test(location.search);
-document.body.classList.toggle('touch', isTouch);
 const touch = createTouchControls({
   canvas,
   onRestart: () => restart(),
@@ -225,6 +230,10 @@ function buildPanel() {
     qBox.appendChild(b);
   }
   showQuality = () => { for (const k in qButtons) qButtons[k].classList.toggle('on', k === quality); };
+  $('fps').addEventListener('click', () => {
+    const keys = Object.keys(QUALITY);
+    setQuality(keys[(keys.indexOf(quality) + 1) % keys.length]);
+  });
   showQuality();
 
   // Neigungssteuerung
@@ -252,12 +261,41 @@ function buildPanel() {
   }
 }
 let showQuality = () => {};
+function applyRatio(ratio) {
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, ratio));
+  resize();
+}
 function setQuality(key) {
   quality = key;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, QUALITY[key].ratio));
-  resize();
+  if (key === 'auto') Object.assign(auto, { ratio: QUALITY.auto.ratio, low: 0, high: 0, check: 0, noGain: 0, capped: false });
+  applyRatio(QUALITY[key].ratio);
   ocean.setDetail(QUALITY[key].segments);
+  ocean.setDetailRes(renderer, QUALITY[key].detail);
   showQuality();
+}
+// Einmal je Sekunde: Auflösung senken, wenn die Bildrate zu niedrig ist, und vorsichtig wieder anheben.
+// Bringt das Senken nichts (Bildrate vom Gerät gedeckelt, etwa im Stromsparmodus), bleibt die Auflösung.
+function adaptQuality(fps, now) {
+  if (quality !== 'auto' || auto.capped || document.hidden) return;
+  if (auto.check > 0 && --auto.check === 0) {
+    if (fps < auto.fpsBefore * 1.08) {
+      if (++auto.noGain >= 2) { auto.capped = true; auto.ratio = QUALITY.auto.ratio; applyRatio(auto.ratio); return; }
+    } else auto.noGain = 0;
+  }
+  if (fps < 48) {
+    auto.high = 0;
+    if (++auto.low >= 2 && auto.ratio > 0.65) {
+      if (now - auto.lastRaise < 8) auto.max = auto.ratio * 0.9; // das letzte Anheben war zu viel
+      auto.fpsBefore = fps; auto.ratio = Math.max(0.65, auto.ratio * 0.85);
+      applyRatio(auto.ratio); auto.low = 0; auto.check = 2;
+    }
+  } else if (fps > 57) {
+    auto.low = 0;
+    if (++auto.high >= 6 && auto.ratio < auto.max) {
+      auto.ratio = Math.min(auto.max, auto.ratio * 1.1);
+      applyRatio(auto.ratio); auto.high = 0; auto.lastRaise = now;
+    }
+  } else { auto.low = 0; auto.high = 0; }
 }
 let showDiscipline = () => {};
 function setDiscipline(key) {
@@ -416,6 +454,11 @@ function updateEffects(dt) {
 
   const life = TRAIL_STEP * (ocean.trailLength - 1);
   const u = ocean.uniforms.uTrail.value;
+  // Kreis, der die ganze Spur umschließt: außerhalb überspringt der Shader die Spur
+  const lastP = trail.length ? trail[trail.length - 1] : null;
+  const ex = lastP ? lastP.x - s.x : 0, ez = lastP ? lastP.z - s.z : 0;
+  const rad = Math.hypot(ex, ez) / 2 + 2.5;
+  ocean.uniforms.uTrailBound.value.set(ex / 2, ez / 2, rad * rad);
   u[0].set(mx - s.x, mz - s.z, trail.length ? trail[0].k : 0, trail.length ? trail[0].w : 0.1);
   for (let i = 1; i < ocean.trailLength; i++) {
     const p = trail[i - 1];
@@ -470,6 +513,7 @@ function frame(now) {
   updateEffects(simDt);
   updateCamera(dtReal);
   ocean.update(s.x, s.z, s.t);
+  ocean.bake(renderer);
   sunLight.position.copy(ocean.sunDir).multiplyScalar(30);
   renderer.render(scene, camera);
   updateHud(dtReal);
@@ -478,6 +522,7 @@ function frame(now) {
   if (fpsTime >= 1) {
     debug.fps = fpsFrames / fpsTime;
     debug.fpsMin = 1 / fpsWorst; fpsWorst = 0;
+    adaptQuality(debug.fps, now / 1000);
     $('fps').textContent = `${debug.fps.toFixed(0)} Bilder/s (min ${debug.fpsMin.toFixed(0)}) · ${renderer.domElement.width}×${renderer.domElement.height} · ${QUALITY[quality].name}`;
     fpsFrames = 0; fpsTime = 0;
   }
@@ -488,7 +533,7 @@ function frame(now) {
 const debug = {
   fps: 0, fpsMin: 0, waves, ocean, cond, view, ui, renderer, camera, touch, setQuality,
   get state() { return s; },
-  restart, applyConditions, setToggle,
+  restart, applyConditions, setToggle, auto,
   keys,
   // Rechnet die Physik ohne Bildausgabe vor (Sekunden, Eingabe oder 'auto')
   env, setDiscipline,
@@ -507,6 +552,7 @@ window.__dw = debug;
 
 buildPanel();
 applyConditions();
+setQuality('auto');
 // Dem Entwicklungsserver melden, dass die Seite bis hierher gekommen ist (hilft bei der Fehlersuche am Handy)
 if (location.protocol === 'https:' && /^517[3-5]$/.test(location.port)) {
   setTimeout(() => {
