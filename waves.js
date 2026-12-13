@@ -1,0 +1,253 @@
+// Seegang als Summe gerichteter Einzelwellen (Tiefwasser, lineare Theorie).
+// Dieselben Wellen werden von der Grafik (Shader) und von der Physik (hier) ausgewertet.
+//
+// Konvention: y zeigt nach oben. Der Wind weht in Richtung -z.
+// Ein Richtungswinkel th ergibt den Vektor (sin th, -cos th) in (x, z).
+
+export const G = 9.81;
+
+export const NS = 6;   // Swell-Komponenten
+export const NW = 58;  // Windsee, als Geometrie dargestellt
+export const ND = 40;  // feine Windsee, nur in der Beleuchtung
+export const NG = NS + NW;
+export const NT = NG + ND;
+
+const TWO_PI = Math.PI * 2;
+const LAMBDA_GEO_MIN = 1.2;    // kürzeste Welle in der Geometrie (m)
+const LAMBDA_DETAIL_MIN = 0.06; // kürzeste Welle in der Beleuchtung (m)
+const LAMBDA_SMOOTH_MIN = 3.0; // kürzeste Welle, der der Fahrer in der Höhe folgt (m)
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Näherung der inversen Normalverteilung (Tukey-Lambda), genügt für die Richtungsstreuung.
+function invNorm(u) {
+  return 4.91 * (Math.pow(u, 0.14) - Math.pow(1 - u, 0.14));
+}
+
+function shuffledNormals(n, rnd) {
+  const z = new Float64Array(n);
+  for (let i = 0; i < n; i++) z[i] = invNorm((i + 0.5) / n);
+  for (let i = n - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    const tmp = z[i]; z[i] = z[j]; z[j] = tmp;
+  }
+  return z;
+}
+
+// JONSWAP-Spektrum S(w) in m^2 s.
+function jonswap(w, wp, alpha, gamma) {
+  const sigma = w <= wp ? 0.07 : 0.09;
+  const r = Math.exp(-((w - wp) * (w - wp)) / (2 * sigma * sigma * wp * wp));
+  return (alpha * G * G) / Math.pow(w, 5) * Math.exp(-1.25 * Math.pow(wp / w, 4)) * Math.pow(gamma, r);
+}
+
+export const DEFAULT_CONDITIONS = {
+  windKn: 22,       // Windgeschwindigkeit in Knoten
+  fetchKm: 40,      // Windwirklänge in km
+  swellH: 0.6,      // signifikante Höhe des Grundswells in m
+  swellT: 9,        // Periode des Grundswells in s
+  swellDirDeg: 15,  // Richtung des Swells relativ zum Wind in Grad
+  steep: 1.0,       // Faktor auf die Höhe der Windsee: steilere See, etwa bei Strömung gegen den Wind
+  chop: 0.8,        // Zuspitzung der Kämme (0 = Sinus, 1 = volle Trochoide)
+  seed: 7,
+};
+
+export class WaveField {
+  constructor() {
+    this.dx = new Float64Array(NT);
+    this.dz = new Float64Array(NT);
+    this.k = new Float64Array(NT);
+    this.amp = new Float64Array(NT);
+    this.omega = new Float64Array(NT);
+    this.phi = new Float64Array(NT);
+    // Für den Shader: A = (dx, dz, k, amp), B = (omega, phase, Restvarianz, 0)
+    this.A = new Float32Array(NT * 4);
+    this.B = new Float32Array(NT * 4);
+    this.chop = 0.8;
+    this.nSmooth = NG;
+    this.stats = {};
+    this.configure(DEFAULT_CONDITIONS);
+  }
+
+  configure(c) {
+    this.conditions = { ...c };
+    const rnd = mulberry32(c.seed | 0);
+    this.chop = c.chop;
+
+    // Feste Zufallswerte je Index, damit sich das Bild beim Verstellen nur stetig ändert.
+    const zWind = shuffledNormals(NW, rnd);
+    const zDetail = shuffledNormals(ND, rnd);
+    const zSwell = shuffledNormals(NS, rnd);
+    const jitter = new Float64Array(NT);
+    for (let i = 0; i < NT; i++) { jitter[i] = rnd(); this.phi[i] = rnd() * TWO_PI; }
+
+    // --- Windsee -----------------------------------------------------------
+    const U = Math.max(c.windKn * 0.5144, 1.5);
+    const F = Math.max(c.fetchKm, 1) * 1000;
+    const wpPM = (0.855 * G) / U;                 // voll entwickelte See
+    const wpFetch = 22 * Math.cbrt((G * G) / (U * F));
+    const wp = Math.max(wpFetch, wpPM);
+    const alpha = Math.max(0.076 * Math.pow((U * U) / (F * G), 0.22), 0.0081);
+    const dev = Math.min(Math.max((wp / wpPM - 1) / 0.3, 0), 1);
+    const gamma = 1 + 2.3 * dev;
+
+    const wGeoMax = Math.sqrt((G * TWO_PI) / LAMBDA_GEO_MIN);
+    const wDetMax = Math.sqrt((G * TWO_PI) / LAMBDA_DETAIL_MIN);
+    const wLo = Math.min(0.72 * wp, wGeoMax * 0.5);
+
+    const spreadPeak = 11; // Exponent der cos^2s-Verteilung an der Spitze
+    const setWind = (idx, w, dw, z) => {
+      const S = jonswap(w, wp, alpha, gamma);
+      const a = Math.sqrt(2 * S * dw) * (c.steep ?? 1);
+      const rel = w / wp;
+      const s = spreadPeak * (rel < 1 ? Math.pow(rel, 5) : Math.pow(rel, -2.5));
+      const sig = Math.min(Math.sqrt(2 / (s + 1)), 0.85);
+      const th = Math.max(-1.45, Math.min(1.45, sig * z));
+      this._set(idx, th, w, a);
+    };
+
+    // Geometrie-Wellen: dichter um die Spitze des Spektrums
+    const edge = (u) => wLo * Math.pow(wGeoMax / wLo, Math.pow(u, 1.3));
+    for (let j = 0; j < NW; j++) {
+      const w0 = edge(j / NW), w1 = edge((j + 1) / NW);
+      const w = w0 + (w1 - w0) * (0.25 + 0.5 * jitter[NS + j]);
+      setWind(NS + j, w, w1 - w0, zWind[j]);
+    }
+    // Detail-Wellen
+    const edgeD = (u) => wGeoMax * Math.pow(wDetMax / wGeoMax, u);
+    for (let j = 0; j < ND; j++) {
+      const w0 = edgeD(j / ND), w1 = edgeD((j + 1) / ND);
+      const w = w0 + (w1 - w0) * (0.25 + 0.5 * jitter[NG + j]);
+      setWind(NG + j, w, w1 - w0, zDetail[j]);
+    }
+
+    // --- Grundswell: schmalbandig in Frequenz und Richtung -----------------
+    const wS = TWO_PI / Math.max(c.swellT, 3);
+    const thS = (c.swellDirDeg * Math.PI) / 180;
+    let sumW = 0;
+    const wgt = new Float64Array(NS);
+    for (let j = 0; j < NS; j++) {
+      const off = ((j + 0.5) / NS - 0.5) * 2; // -1..1
+      wgt[j] = Math.exp(-2 * off * off);
+      sumW += wgt[j];
+    }
+    const m0S = Math.pow(c.swellH / 4, 2);
+    for (let j = 0; j < NS; j++) {
+      const off = ((j + 0.5) / NS - 0.5) * 2;
+      const w = wS * (1 + 0.07 * off);
+      const a = Math.sqrt((2 * m0S * wgt[j]) / sumW);
+      this._set(j, thS + 0.09 * zSwell[j], w, a);
+    }
+
+    // Wellen, denen der Fahrer in der Höhe folgt: Swell + Windsee bis zur Grenzwellenlänge
+    this.nSmooth = NG;
+    for (let i = NS; i < NG; i++) {
+      if (TWO_PI / this.k[i] < LAMBDA_SMOOTH_MIN) { this.nSmooth = i; break; }
+    }
+
+    // Steilheitsvarianz aller Wellen ab Index i (für den Shader: was er weglässt, wird Rauheit)
+    let tail = 0;
+    for (let i = NT - 1; i >= 0; i--) {
+      const W = this.k[i] * this.amp[i];
+      tail += 0.5 * W * W;
+      this.B[i * 4 + 2] = tail;
+    }
+
+    // Kennwerte
+    let m0 = 0, m0Wind = 0, mss = 0, mssGeo = 0, wVar = 0;
+    for (let i = 0; i < NT; i++) {
+      const e = 0.5 * this.amp[i] * this.amp[i];
+      m0 += e;
+      if (i >= NS) m0Wind += e;
+      mss += e * this.k[i] * this.k[i];
+      if (i < NG) { wVar += e * this.omega[i] * this.omega[i]; mssGeo += e * this.k[i] * this.k[i]; }
+    }
+    const kp = (wp * wp) / G;
+    this.stats = {
+      windMs: U,
+      hs: 4 * Math.sqrt(m0),
+      hsWind: 4 * Math.sqrt(m0Wind),
+      tp: TWO_PI / wp,
+      lambdaP: TWO_PI / kp,
+      cp: G / wp,
+      swellC: G / wS,
+      swellLambda: (TWO_PI * G) / (wS * wS),
+      slopeRms: Math.sqrt(mss),
+      slopeRmsGeo: Math.sqrt(mssGeo),
+      wRms: Math.sqrt(wVar), // Effektivwert der vertikalen Wassergeschwindigkeit
+    };
+    return this.stats;
+  }
+
+  _set(i, th, w, a) {
+    const k = (w * w) / G;
+    this.dx[i] = Math.sin(th);
+    this.dz[i] = -Math.cos(th);
+    this.k[i] = k;
+    this.omega[i] = w;
+    this.amp[i] = a;
+    this.A[i * 4] = this.dx[i];
+    this.A[i * 4 + 1] = this.dz[i];
+    this.A[i * 4 + 2] = k;
+    this.A[i * 4 + 3] = a;
+    this.B[i * 4] = w;
+  }
+
+  // Phasen für den Shader, bezogen auf den Ursprung (ox, oz). Hier in doppelter Genauigkeit,
+  // damit der Shader nur mit kleinen lokalen Koordinaten rechnen muss.
+  updatePhases(ox, oz, t) {
+    for (let i = 0; i < NT; i++) {
+      let p = this.k[i] * (this.dx[i] * ox + this.dz[i] * oz) - this.omega[i] * t + this.phi[i];
+      p -= Math.floor(p / TWO_PI) * TWO_PI;
+      this.B[i * 4 + 1] = p;
+    }
+  }
+
+  // Findet zum Weltpunkt (x, z) den unverschobenen Punkt (x0, z0) der Trochoidenfläche
+  // und liefert die Wasserhöhe h sowie die geglättete Höhe hs (nur längere Wellen).
+  locate(x, z, t, out, iterations = 4) {
+    const { dx, dz, k, amp, omega, phi } = this;
+    const Q = this.chop;
+    let x0 = x, z0 = z;
+    for (let it = 0; it < iterations; it++) {
+      let ox = 0, oz = 0;
+      for (let i = 0; i < NG; i++) {
+        const s = Math.sin(k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i]);
+        const d = Q * amp[i] * s;
+        ox -= dx[i] * d; oz -= dz[i] * d;
+      }
+      x0 = x - ox; z0 = z - oz;
+    }
+    let h = 0, hs = 0;
+    const ns = this.nSmooth;
+    for (let i = 0; i < NG; i++) {
+      const v = amp[i] * Math.cos(k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i]);
+      h += v;
+      if (i < ns) hs += v;
+    }
+    out.x0 = x0; out.z0 = z0; out.h = h; out.hs = hs;
+    return out;
+  }
+
+  // Geschwindigkeit des Wassers (Orbitalbewegung) in der Tiefe depth unter der Oberfläche.
+  velocity(x0, z0, t, depth, out) {
+    const { dx, dz, k, amp, omega, phi } = this;
+    let ux = 0, uy = 0, uz = 0;
+    for (let i = 0; i < NG; i++) {
+      const th = k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i];
+      const aw = amp[i] * omega[i] * Math.exp(-k[i] * depth);
+      const c = aw * Math.cos(th);
+      ux += dx[i] * c; uz += dz[i] * c;
+      uy += aw * Math.sin(th);
+    }
+    out.x = ux; out.y = uy; out.z = uz;
+    return out;
+  }
+}
