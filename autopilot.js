@@ -16,7 +16,8 @@ export function createAutopilot() {
 export function autopilotInput(ap, s, waves, env) {
   if (s.mode === 'water') {
     // Nach Lee drehen; je nach Disziplin anpaddeln oder den Parawing ziehen lassen, zuletzt pumpen
-    const steer = Math.max(-1, Math.min(1, -s.heading * 1.5));
+    const dh = Math.atan2(Math.sin((env.aim || 0) - s.heading), Math.cos((env.aim || 0) - s.heading));
+    const steer = Math.max(-1, Math.min(1, dh * 1.5));
     const sup = env.discipline !== 'parawing';
     return { steer, pump: s.stamina > 0.25 && s.speedW > 2.5, wing: !sup, paddle: sup && s.stamina > 0.1 };
   }
@@ -35,13 +36,16 @@ export function autopilotInput(ap, s, waves, env) {
         vsum += sim.speed; n++;
       }
       let score;
+      // Flaches Riff und Brandung meiden: dort endet die Fahrt
+      const shallow = env.depthAt ? env.depthAt(sim.x, sim.z) < 4.5 : false;
       if (sim.mode === 'water') score = -100 + n * DT;
       else {
-        const progress = -(sim.z - s.z);              // Strecke nach Lee
+        const aim = env.aim || 0;                     // Wunschkurs: nach Lee oder zum Ziel des Spots
+        const progress = (sim.x - s.x) * Math.sin(aim) - (sim.z - s.z) * Math.cos(aim);
         const ekin = (sim.speed * sim.speed) / (2 * G); // Geschwindigkeit als Höhe
-        const off = Math.abs(sim.heading);
+        const off = Math.abs(Math.atan2(Math.sin(sim.heading - aim), Math.cos(sim.heading - aim)));
         score = ekin + 0.08 * progress + 0.3 * minV - (off > 1.1 ? (off - 1.1) * 4 : 0)
-          - 0.05 * Math.abs(c - ap.steer);
+          - 0.05 * Math.abs(c - ap.steer) - (shallow ? 40 : 0);
       }
       if (score > best) { best = score; bestC = c; }
     }

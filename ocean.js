@@ -15,9 +15,9 @@ const MESH_SEGMENTS = 512;
 const MESH_A = 10;                       // Übergang von gleichmäßiger zu wachsender Maschenweite (m)
 const MESH_RADIUS = 6500;
 const NTRAIL = 20;                       // Stützpunkte des Kielwassers
-const MESH_FAR_K = 6500;                 // weit draußen wächst der Ringabstand mit r^2 (etwa ein Bildpunkt je Ring)
+const MESH_FAR_K = 6500;                 // weit draußen wächst der Ringabstand mit r^2; größer = feiner in der Ferne
 
-const COMMON = /* glsl */ `
+export const COMMON = /* glsl */ `
 uniform vec3 uSunDir;
 uniform float uExposure;
 
@@ -40,9 +40,20 @@ vec3 toScreen(vec3 x) {
 
 const OCEAN_VERT = /* glsl */ `
 #define NG ${NG}
+#define NS ${NS}
 uniform vec4 uWaveA[NG];
 uniform vec4 uWaveB[NG];
 uniform float uChop;
+// Riff: Karte des Spots mit Wassertiefe (r) und Rückstand des Swells über flachem Grund (g).
+// uDepthU/V rechnen die Lage relativ zum Fahrer in Kartenkoordinaten um,
+// uShoal = (Wellenzahl des Swells, Höhe des Swells, Höhe der Windsee, 1 = Riff an)
+uniform sampler2D uDepthMap;
+uniform vec3 uDepthU;
+uniform vec3 uDepthV;
+uniform vec4 uShoal;
+uniform float uSwellSum; // Summe der Swell-Amplituden
+varying vec4 vReef;  // Dämpfung, Brandung, Wassertiefe, Aufsteilen des Swells
+varying vec3 vSwell; // Zeiger des Swells (Kamm bei Winkel null, Länge = Größe der Welle im Set), Rückstand je Wellenzahl
 attribute vec2 aSpacing; // Maschenweite radial und quer (m)
 varying vec2 vX0;
 varying vec3 vPos;
@@ -58,20 +69,49 @@ void main() {
   vec2 slope = vec2(0.0);
   vec3 jac = vec3(0.0);
   float wv = 0.0;
+  // Flachwasser, dieselben Formeln wie in waves.js (shoal, breaking, locate)
+  float dep = 99.0, lim = 1.0, ks = 1.0, brk = 0.0, lagK = 0.0, kr = 1.0;
+  if (uShoal.w > 0.0) {
+    vec2 duv = vec2(uDepthU.x + dot(uDepthU.yz, x0), uDepthV.x + dot(uDepthV.yz, x0));
+    float inside = min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y));
+    if (inside > 0.0) {
+      vec2 tx = texture2D(uDepthMap, duv).rg;
+      float fade = smoothstep(0.0, 0.02, inside);
+      dep = mix(40.0, tx.r, fade);
+      lagK = tx.g * fade / uShoal.x;
+      ks = clamp(0.707 * pow(max(uShoal.x * dep, 1e-3), -0.25), 1.0, 2.0);
+      float sat = length(vec2(uShoal.y * ks, uShoal.z)) / max(0.6 * dep, 1e-3);
+      lim = min(1.0, 1.0 / sat);
+      brk = smoothstep(0.9, 1.5, sat);
+      // über flachem Grund sind die Wellen kürzer und damit steiler
+      kr = inversesqrt(max(tanh(uShoal.x * max(dep, 0.4)), 0.02));
+    }
+  }
+  // Zeiger des Swells: Summe seiner Anteile. Daraus folgt, ob die Welle hier gerade bricht.
+  vec2 sw = vec2(0.0);
+  for (int i = 0; i < NS; i++) {
+    vec4 A = uWaveA[i];
+    float th = A.z * (dot(A.xy, x0) + lagK) + uWaveB[i].y;
+    sw += A.w * vec2(cos(th), sin(th));
+  }
+  float bw = uShoal.w > 0.0 ? smoothstep(0.7, 1.0, (2.0 * length(sw) * ks + 0.4 * uShoal.z) / max(0.78 * dep, 1e-3)) : 0.0;
+  float chopS = uChop * (1.0 + 2.0 * bw); // brechende Wellen sind vorn steiler
   for (int i = 0; i < NG; i++) {
     vec4 A = uWaveA[i];
+    bool swell = i < NS;
+    A.w *= (swell ? ks : 1.0) * lim;
     // Wellen, die in ihrer Laufrichtung kürzer als einige Maschen sind, lässt die Geometrie weg
     float pr = abs(dot(A.xy, rHat));
     float spacing = max(aSpacing.x * pr, aSpacing.y * sqrt(max(1.0 - pr * pr, 0.0)));
     float w = clamp(3.1415927 / (A.z * max(spacing, 1e-3)) - 1.0, 0.0, 1.0);
     // Für die Neigung gilt eine strengere Grenze: voll ab zehn Maschen je Wellenlänge
     float wn = clamp(1.2566371 / (A.z * sIso) - 1.0, 0.0, 1.0);
-    float th = A.z * dot(A.xy, x0) + uWaveB[i].y;
+    float th = A.z * (dot(A.xy, x0) + (swell ? lagK : 0.0)) + uWaveB[i].y;
     float sn = sin(th), cs = cos(th);
     float a = A.w * w;
     d.y += a * cs;
-    d.xz -= A.xy * (uChop * a * sn);
-    float W = A.z * A.w * wn;
+    d.xz -= A.xy * ((swell ? chopS : uChop) * a * sn);
+    float W = A.z * A.w * wn * (swell ? kr : 1.0);
     slope -= A.xy * (W * sn);
     jac += vec3(A.x * A.x, A.y * A.y, A.x * A.y) * (W * cs);
     wv += A.w * uWaveB[i].x * sn * wn;
@@ -82,6 +122,8 @@ void main() {
   vSlope = slope;
   vJac = jac;
   vAux = vec2(sIso, wv);
+  vReef = vec4(lim, brk, dep, ks);
+  vSwell = vec3(sw / max(uSwellSum, 1e-3), lagK);
   gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
 }
 `;
@@ -146,6 +188,10 @@ varying vec3 vPos;
 varying vec2 vSlope;
 varying vec3 vJac;
 varying vec2 vAux;
+varying vec4 vReef;
+varying vec3 vSwell;
+uniform vec4 uShoal;
+uniform float uSwellSum;
 ${COMMON}
 
 float hash(vec2 p) {
@@ -168,9 +214,11 @@ void main() {
   // die Schleife dort enden; ihr Anteil geht über B.z in die Rauheit ein.
   float sMax = max(sqrt(dot(gx, gx) + dot(gy, gy)), 1e-6);
   float sMin = abs(gx.x * gy.y - gx.y * gy.x) / sMax;
+  float lim = vReef.x, brk = vReef.y, dep = vReef.z;
   for (int i = 0; i < NG; i++) {
     vec4 A = uWaveA[i];
-    if (i >= NS && A.z * sMin > 2.43) { var += uWaveB[i].z; break; }
+    if (i >= NS && A.z * sMin > 2.43) { var += uWaveB[i].z * lim * lim; break; }
+    A.w *= (i < NS ? vReef.w : 1.0) * lim;
     // Was das Netz hier schon fein genug auflöst, kommt interpoliert aus den Netzpunkten
     float wn = clamp(1.2566371 / (A.z * sIso) - 1.0, 0.0, 1.0);
     if (wn >= 1.0) continue;
@@ -182,7 +230,7 @@ void main() {
     float part = 1.0 - wn;
     // In ihrer Laufrichtung kleiner als ein Bildpunkt: nur Rauheit, keine Winkelfunktionen nötig
     if (w <= 0.0) { var += W * W * 0.5 * part; continue; }
-    float th = A.z * dot(A.xy, vX0) + B.y;
+    float th = A.z * (dot(A.xy, vX0) + (i < NS ? vSwell.z : 0.0)) + B.y;
     float s = sin(th), c = cos(th);
     float Ws = W * w * part * s, Wc = W * w * part * c;
     yx -= A.x * Ws; yz -= A.y * Ws;
@@ -198,6 +246,7 @@ void main() {
   vec4 dB = texture2D(uDetail, (vX0 + uOriginB) / uTile.y);
   vec2 fine = dA.rg + dB.ba;
   if (uDetailInfo.w > 0.5) fine = (fine - 1.0) * 2.5;
+  fine *= lim;
   yx += fine.x; yz += fine.y;
   float foot = sqrt(sMin * sMax);
   var += uDetailInfo.x * clamp(log2(2.0 * foot / uDetailInfo.y) / log2(uDetailInfo.z / uDetailInfo.y), 0.0, 1.0);
@@ -240,6 +289,13 @@ void main() {
   vec3 scat = vec3(0.015, 0.20, 0.19);
   vec3 body = deep * (0.5 + 0.85 * nl) * (0.8 + 0.4 * h01) + scat * (0.06 + 0.34 * h01 * h01) * (0.35 + 0.5 * nl + 1.6 * back * thin);
 
+  // Über flachem Riff und Sand scheint der helle Grund durch: türkis statt dunkelblau
+  vec2 wq = vX0 + uOriginMod;
+  float patchy = vnoise(wq * 0.5);
+  float shallow = exp(-dep / 3.2);
+  vec3 reefCol = mix(vec3(0.02, 0.24, 0.25), vec3(0.09, 0.46, 0.40), patchy) * (0.5 + 0.7 * nl);
+  body = mix(body, reefCol, shallow * 0.92);
+
   vec3 col = mix(body, refl, fres) + glint;
 
   // Schaumkronen, wo sich die Fläche zusammenschiebt
@@ -248,6 +304,24 @@ void main() {
   float nzL = vnoise(wp * 0.5);
   float foam = clamp((uFoam - Jfoam) / 0.12 + (nz - 0.5) * 0.9 + (nzL - 0.5) * 0.4, 0.0, 1.0);
   foam *= smoothstep(2500.0, 600.0, dist);
+  // Brandung. Jede Welle bricht für sich: Der Zeiger des Swells sagt, wie groß die Welle im Set gerade
+  // ist und wo ihr Kamm liegt. Große Wellen brechen weiter draußen. Der Schaum sitzt vorn am Kamm am
+  // dichtesten und läuft dahinter aus; über dem flachen Riff bleiben Streifen, am Ufer ein Saum.
+  if (dep < 30.0 && uShoal.w > 0.0) {
+    float set = length(vSwell.xy);
+    float bw = smoothstep(0.7, 1.0, (2.0 * set * uSwellSum * vReef.w + 0.4 * uShoal.z) / max(0.78 * dep, 1e-3));
+    float ph = atan(vSwell.y, vSwell.x);                      // 0 = Kamm, positiv = vor dem Kamm
+    float front = ph > 0.0 ? smoothstep(0.9, 0.2, ph) : exp(0.55 * ph);
+    float lip = ph > -0.15 ? smoothstep(0.75, 0.25, ph) : 0.0; // geschlossene weiße Front
+    // hinter der Front reißt der Schaum auf: feine Flecken statt gleichmäßigem Schleier
+    float fleck = 0.55 * vnoise(wp * 3.0) + 0.45 * vnoise(wp * 11.0);
+    float torn = smoothstep(0.42, 0.62, front * 1.15 - 0.12 + (fleck - 0.5) * 0.85 + (nzL - 0.5) * 0.3);
+    float surf = bw * max(lip, torn);
+    // aufgelöster Schaum, der zwischen den Wellen liegen bleibt
+    surf = max(surf, brk * 0.3 * smoothstep(0.12, 0.6, lim) * smoothstep(0.62, 0.9, nz * 0.55 + nzL * 0.45));
+    surf = max(surf, smoothstep(0.9, 0.25, dep) * (0.35 + 0.65 * nz));
+    foam = max(foam, surf * smoothstep(9000.0, 2500.0, dist));
+  }
   // Kielwasser: schmale Schaumspur hinter dem Mast, breiter wenn das Brett aufsetzt
   vec2 pw = vPos.xz;
   vec2 toTrail = pw - uTrailBound.xy;
@@ -315,13 +389,27 @@ void main() {
 }
 `;
 
-function buildOceanGeometry(M = MESH_SEGMENTS) {
+// Himmel ohne Bildschirm-Aufbereitung, unten in die Wasserfarbe übergehend: Vorlage für Spiegelungen
+// auf Brett, Foil und Fahrer.
+const ENV_FRAG = /* glsl */ `
+varying vec3 vDir;
+${COMMON}
+void main() {
+  vec3 d = normalize(vDir);
+  vec3 c = skyColor(d);
+  vec3 water = vec3(0.02, 0.10, 0.16);
+  c = mix(c, water, smoothstep(0.0, -0.25, d.y));
+  gl_FragColor = vec4(c, 1.0);
+}
+`;
+
+function buildOceanGeometry(M = MESH_SEGMENTS, farK = MESH_FAR_K) {
   const B = (Math.PI * 2) / M;
   // Ringradien: innen gleichmäßig fein, dann proportional zu r, weit draußen proportional zu r^2
   const radii = [], steps = [];
   let r = MESH_A * (Math.exp(B) - 1);
   while (r < MESH_RADIUS) {
-    const d = Math.max(B * (r + MESH_A), (r * r) / MESH_FAR_K);
+    const d = Math.max(B * (r + MESH_A), (r * r) / farK);
     radii.push(r); steps.push(d);
     r += d;
   }
@@ -370,6 +458,8 @@ export function createOcean(waves) {
     uSunDir: { value: sunDir },
     uExposure: { value: 1.0 },
   };
+  const deepTex = new THREE.DataTexture(new Uint16Array([THREE.DataUtils.toHalfFloat(40), 0]), 1, 1, THREE.RGFormat, THREE.HalfFloatType);
+  deepTex.needsUpdate = true;
   const uniforms = {
     ...shared,
     uWaveA: { value: waves.A.subarray(0, NG * 4) },
@@ -388,7 +478,13 @@ export function createOcean(waves) {
     uShadow: { value: [new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4(), new THREE.Vector4()] },
     uTrail: { value: Array.from({ length: NTRAIL }, () => new THREE.Vector4()) },
     uTrailBound: { value: new THREE.Vector3(0, 0, 0) },
+    uDepthMap: { value: deepTex },
+    uDepthU: { value: new THREE.Vector3() },
+    uDepthV: { value: new THREE.Vector3() },
+    uShoal: { value: new THREE.Vector4(0.04, 0.6, 1, 0) },
+    uSwellSum: { value: 0.3 },
   };
+  let reef = null; // Tiefenkarte des Spots: { tex, u: [u0, ux, uz], v: [v0, vx, vz] }
   const material = new THREE.ShaderMaterial({
     uniforms, vertexShader: OCEAN_VERT, fragmentShader: OCEAN_FRAG, side: THREE.DoubleSide,
   });
@@ -457,9 +553,9 @@ export function createOcean(waves) {
     refreshBaseVar();
   }
 
-  let segments = MESH_SEGMENTS;
+  let segments = MESH_SEGMENTS, far = MESH_FAR_K;
   return {
-    mesh, sky, uniforms, sunDir, trailLength: NTRAIL,
+    mesh, sky, uniforms, shared, sunDir, trailLength: NTRAIL,
     setDetailRes,
     // Je Bild vor dem Zeichnen: feine Wellen in die Textur rechnen
     bake(renderer) {
@@ -470,19 +566,46 @@ export function createOcean(waves) {
       renderer.setRenderTarget(prev);
     },
     // Feinheit des Netzes ändern (Anzahl der Segmente im Kreis)
-    setDetail(m) {
-      if (m === segments) return;
-      segments = m;
+    get segments() { return segments; },
+    // Umgebungstextur aus dem Himmel erzeugen (nach jeder Änderung des Sonnenstands neu)
+    makeEnvironment(renderer) {
+      const envScene = new THREE.Scene();
+      const envMat = new THREE.ShaderMaterial({
+        uniforms: shared, vertexShader: SKY_VERT, fragmentShader: ENV_FRAG,
+        side: THREE.BackSide, depthWrite: false, depthTest: false,
+      });
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), envMat);
+      dome.frustumCulled = false;
+      envScene.add(dome);
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const rt = pmrem.fromScene(envScene, 0, 0.1, 10);
+      pmrem.dispose(); envMat.dispose(); dome.geometry.dispose();
+      return rt;
+    },
+    // farK: Feinheit in der Ferne. Bei kleinen Werten verschwinden ferne Wellen aus der Form des Meeres,
+    // der Horizont wird flach und große See wirkt klein.
+    setDetail(m, farK = MESH_FAR_K) {
+      if (m === segments && farK === far) return;
+      segments = m; far = farK;
       mesh.geometry.dispose();
-      mesh.geometry = buildOceanGeometry(m);
+      mesh.geometry = buildOceanGeometry(m, farK);
     },
     setSun(azimuthDeg, elevationDeg) {
       const az = (azimuthDeg * Math.PI) / 180, el = (elevationDeg * Math.PI) / 180;
       sunDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
     },
     // Je Bild: Phasen auf den Fahrer beziehen, damit der Shader mit kleinen Zahlen rechnet
+    // Riff eines Spots ein- oder ausschalten (null = überall tiefes Wasser)
+    setReef(r) { reef = r; },
     update(ox, oz, t) {
       waves.updatePhases(ox, oz, t);
+      if (reef && reef.tex) {
+        uniforms.uDepthMap.value = reef.tex;
+        uniforms.uDepthU.value.set(reef.u[0] + reef.u[1] * ox + reef.u[2] * oz, reef.u[1], reef.u[2]);
+        uniforms.uDepthV.value.set(reef.v[0] + reef.v[1] * ox + reef.v[2] * oz, reef.v[1], reef.v[2]);
+        uniforms.uShoal.value.set(waves.kSwell, waves.hsSwell, waves.stats.hsWind, 1);
+        uniforms.uSwellSum.value = waves.swellSum;
+      } else uniforms.uShoal.value.w = 0;
       uniforms.uChop.value = waves.chop;
       uniforms.uOriginMod.value.set(((ox % 512) + 512) % 512, ((oz % 512) + 512) % 512);
       uniforms.uOriginA.value.set(((ox % TILE_A) + TILE_A) % TILE_A, ((oz % TILE_A) + TILE_A) % TILE_A);

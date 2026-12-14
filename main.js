@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { WaveField, DEFAULT_CONDITIONS } from './waves.js';
-import { FOIL, FOILS, setFoil, createState, step } from './foiler.js';
+import { FOIL, FOILS, WING_SIZES, setFoil, setWingSize, createState, step } from './foiler.js';
 import { createAutopilot, autopilotInput } from './autopilot.js';
 import { createOcean } from './ocean.js';
 import { createRider } from './rider.js';
 import { createSpray } from './spray.js';
 import { createTouchControls } from './touch.js';
+import { createSpot } from './spot.js';
+import { MALIKO } from './maliko.js';
 
 const KN = 0.5144;
 const DT = 1 / 120;
@@ -24,15 +26,17 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 // Qualitätsstufen: Auflösung (Faktor auf die Bildschirmpunkte), Feinheit des Netzes, Textur der feinen Wellen.
 // "Auto" passt die Auflösung laufend an, sodass die Bildrate hoch bleibt.
 const QUALITY = {
-  auto: { name: 'Auto', ratio: isTouch ? 1.25 : 1.5, segments: isTouch ? 320 : 512, detail: isTouch ? 256 : 512 },
-  hoch: { name: 'Hoch', ratio: 1.5, segments: 512, detail: 512 },
-  mittel: { name: 'Mittel', ratio: 1.1, segments: 384, detail: 256 },
-  niedrig: { name: 'Niedrig', ratio: 0.8, segments: 256, detail: 256 },
+  // far: Feinheit des Wellennetzes in der Ferne. Größere Werte halten ferne Wellen in der Form des Meeres,
+  // sodass der Horizont bei großer See nicht flach wirkt.
+  auto: { name: 'Auto', ratio: isTouch ? 1.25 : 1.5, segments: isTouch ? 320 : 512, detail: isTouch ? 256 : 512, far: isTouch ? 16000 : 30000 },
+  hoch: { name: 'Hoch', ratio: 1.5, segments: 512, detail: 512, far: 30000 },
+  mittel: { name: 'Mittel', ratio: 1.1, segments: 384, detail: 256, far: 16000 },
+  niedrig: { name: 'Niedrig', ratio: 0.8, segments: 256, detail: 256, far: 6500 },
 };
 let quality = 'auto';
-const auto = { ratio: QUALITY.auto.ratio, max: QUALITY.auto.ratio, low: 0, high: 0, check: 0, fpsBefore: 0, prevRatio: 0, noGain: 0, capped: false, lastRaise: -99 };
+const auto = { phase: 'res', note: '', meshTried: false, ratio: QUALITY.auto.ratio, max: QUALITY.auto.ratio, low: 0, high: 0, check: 0, fpsBefore: 0, noGain: 0, lastRaise: -99 };
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(58, 1, 0.5, 30000);
+const camera = new THREE.PerspectiveCamera(58, 1, 0.5, 90000);
 
 const waves = new WaveField();
 const cond = { ...DEFAULT_CONDITIONS };
@@ -45,8 +49,8 @@ const rider = createRider();
 scene.add(rider.group, rider.wing);
 const spray = createSpray();
 scene.add(spray.points);
-const sunLight = new THREE.DirectionalLight(0xfff0d8, 2.8);
-const hemi = new THREE.HemisphereLight(0xcfe2ff, 0x0b3a4a, 1.3);
+const sunLight = new THREE.DirectionalLight(0xfff0d8, 2.6);
+const hemi = new THREE.HemisphereLight(0xcfe2ff, 0x0b3a4a, 0.45);
 scene.add(sunLight, hemi);
 
 function resize() {
@@ -62,13 +66,99 @@ resize();
 let s = createState(0, 7);
 const ap = createAutopilot();
 const run = { startZ: 0, foilTime: 0, time: 0 };
-const ui = { overlay: false, auto: false, cam: 0, wing: false };
+let pumpVis = 0, strokeVis = 0;
+const ui = { overlay: false, auto: false, cam: 0, wing: false, spot: 'frei' };
 const q = {};
 const trail = []; // Kielwasser: letzte Positionen mit Zeit, Stärke und Breite
 let trailTimer = 0;
 
 const uq = {};
+// --- Orte ---------------------------------------------------------------------
+// "frei" ist das offene Meer ohne Land; ein Spot bringt Gelände, Strecke und eigene Bedingungen mit.
+const SPOTS = { frei: null, maliko: MALIKO };
+const spotCache = {};
+let spot = null;
+const course = { time: 0, foilTime: 0, path: 0, starts: 0, restarts: 0, finished: false, track: [], trackTimer: 0, lastWater: [0, 0], aground: 0, reefHit: false, surf: 0, inSurf: 0 };
+const surfQ = {};
+
+function toStart() {
+  s.x = 0; s.z = 0;
+  restart();
+  Object.assign(course, { time: 0, foilTime: 0, path: 0, starts: 0, restarts: 0, finished: false, track: [[s.x, s.z]], trackTimer: 0, lastWater: [s.x, s.z], aground: 0, reefHit: false, surf: 0, inSurf: 0 });
+  $('result').classList.remove('show');
+}
+function setSpot(key) {
+  if (spot) { scene.remove(spot.terrain, spot.marker); spot = null; }
+  ui.spot = key;
+  if (SPOTS[key]) {
+    spot = spotCache[key] || (spotCache[key] = createSpot(SPOTS[key], ocean.shared, { low: isTouch, anisotropy: renderer.capabilities.getMaxAnisotropy() }));
+    scene.add(spot.terrain, spot.marker);
+    // Riff: dieselbe Tiefenkarte für Wellenrechnung, Bild und Autopilot
+    waves.depthAt = spot.depthAt; waves.lagAt = spot.lagAt; env.depthAt = spot.depthAt; ocean.setReef(spot.depth);
+    Object.assign(cond, spot.def.conditions);
+    sliderEls.forEach((f) => f());
+    applyConditions();
+    document.body.classList.add('spot');
+    toStart();
+  } else {
+    document.body.classList.remove('spot');
+    waves.depthAt = null; waves.lagAt = null; env.depthAt = null; ocean.setReef(null);
+    env.aim = 0;
+    $('result').classList.remove('show');
+  }
+  showSpot();
+}
+let showSpot = () => {};
+
+// Je Rechenschritt: Strecke mitzählen, Land und Ziel prüfen
+function courseStep(dt) {
+  if (!spot) return;
+  env.aim = Math.atan2(spot.finish.x - s.x, -(spot.finish.z - s.z));
+  // Grund: an Land, oder das Foil schlägt auf dem Riff auf (Unterkante des Foils tiefer als der Grund)
+  const dep = spot.depthAt(s.x, s.z);
+  const onLand = spot.heightAt(s.x, s.z) > 0.5, onReef = !onLand && s.y - FOIL.mast < -dep + 0.05;
+  if (onLand || onReef) {
+    // zurück an die letzte Stelle mit genug Wasser, Fahrt weg
+    s.x = course.lastWater[0]; s.z = course.lastWater[1];
+    s.vx = 0; s.vz = 0; s.speedW = 0; s.speed = 0; s.mode = 'water';
+    course.aground = 3; course.reefHit = onReef; course.surf = 0;
+  } else if (dep > 1.8) { course.lastWater[0] = s.x; course.lastWater[1] = s.z; }
+  course.aground = Math.max(0, course.aground - dt);
+  // Brandung: Wer auf dem Foil in eine brechende Welle gerät, wird vom Weißwasser heruntergeholt
+  waves.locate(s.x, s.z, s.t, surfQ, 2);
+  course.surf = clamp(course.surf + (surfQ.surf > 0.5 ? dt : -2 * dt), 0, 2);
+  course.inSurf = Math.max(0, course.inSurf - dt);
+  if (s.mode === 'foil' && course.surf > 0.35) {
+    s.mode = 'water'; s.speedW = s.speed * 0.45; s.vx *= 0.45; s.vz *= 0.45; s.vy = 0; s.drops++;
+    course.surf = 0; course.inSurf = 3;
+  }
+  if (course.finished) return;
+  course.time += dt; course.path += s.speed * dt;
+  if (s.mode === 'foil') course.foilTime += dt;
+  course.trackTimer -= dt;
+  if (course.trackTimer <= 0) { course.trackTimer = 3; course.track.push([s.x, s.z]); }
+  if (spot.distanceToFinish(s) < spot.def.finish.radius) finishCourse();
+}
+const clock = (sec) => { const t = Math.floor(sec); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
+function finishCourse() {
+  course.finished = true;
+  const km = spot.courseLength / 1000, hours = course.time / 3600;
+  const rows = [
+    ['Zeit', clock(course.time)],
+    ['Schnitt', `${de(km / hours)} km/h (${de(km / hours / 1.852)} kn)`],
+    ['Auf dem Foil', Math.round((100 * course.foilTime) / Math.max(course.time, 1)) + ' %'],
+    [env.discipline === 'sup' ? 'Paddle-ups' : 'Wasserstarts', String(course.starts + s.starts)],
+    ['Neustarts im Flug', String(course.restarts)],
+    ['Mehrstrecke', Math.round(100 * (course.path / spot.courseLength - 1)) + ' %'],
+  ];
+  $('resultSpot').textContent = `${spot.def.name} · ${de(km)} km`;
+  $('resultRows').innerHTML = rows.map(([a, b]) => `<div class="row"><span>${a}</span><b>${b}</b></div>`).join('');
+  $('result').classList.add('show');
+}
+
 function restart() {
+  // Auf einer Strecke zählen Neustarts mit, die bisherigen Wasserstarts bleiben erhalten
+  if (!course.finished) { course.starts += s.starts; course.restarts++; }
   const t = s.t, x = s.x;
   let z = s.z;
   // Startplatz: in den nächsten 80 m nach Lee die Stelle, an der das Wasser am stärksten steigt
@@ -89,11 +179,29 @@ function restart() {
   ap.nextDecision = 0;
 }
 
+// Spiegelungen: Himmel als Umgebungstextur, neu erzeugt, wenn sich der Sonnenstand geändert hat
+let envTarget = null, envKey = '', envTimer = 0;
+function scheduleEnvironment() {
+  const key = view.sunAz + '/' + view.sunEl;
+  if (key === envKey) return;
+  envKey = key;
+  clearTimeout(envTimer);
+  envTimer = setTimeout(() => {
+    const rt = ocean.makeEnvironment(renderer);
+    scene.environment = rt.texture;
+    if (envTarget) envTarget.dispose();
+    envTarget = rt;
+  }, envTarget ? 250 : 0);
+}
+
 function applyConditions() {
   waves.configure(cond);
+  // Riff: das Eindrehen der Wellen hängt von Richtung und Länge des Swells ab
+  if (spot) spot.setSwell((cond.swellDirDeg * Math.PI) / 180, waves.kSwell);
   env.windZ = -waves.stats.windMs;
   ocean.applyConditions();
   ocean.setSun(view.sunAz, view.sunEl);
+  scheduleEnvironment();
   const st = waves.stats;
   $('seaStats').innerHTML =
     `Wellenhöhe <b>${de(st.hs)} m</b> · Periode <b>${de(st.tp)} s</b><br>` +
@@ -161,6 +269,9 @@ const PRESETS = [
   { name: 'Klassisch · 22 kn', c: { windKn: 22, fetchKm: 40, swellH: 0.6, swellT: 9, swellDirDeg: 15 } },
   { name: 'Stark · 30 kn', c: { windKn: 30, fetchKm: 80, swellH: 1.0, swellT: 10, swellDirDeg: 10 } },
   { name: 'Swell + Wind', c: { windKn: 18, fetchKm: 25, swellH: 2.0, swellT: 12, swellDirDeg: -20 } },
+  // Großer Tag: hoher, langer Grundswell unter der Windsee, wie ihn Spiele gern als Vorgabe nehmen
+  { name: 'Großer Swell · 22 kn', c: { windKn: 22, fetchKm: 60, swellH: 3.0, swellT: 9, swellDirDeg: 5 } },
+  { name: 'Sturm · 38 kn', c: { windKn: 38, fetchKm: 200, swellH: 2.0, swellT: 12, swellDirDeg: 10 } },
 ];
 
 const sliderEls = [];
@@ -178,6 +289,19 @@ function buildPanel() {
     show();
     box.appendChild(wrap);
   }
+  const spotBox = $('spots'), spotButtons = {};
+  for (const [key, name, sub] of [['frei', 'Offenes Meer', 'ohne Land'], ['maliko', MALIKO.name, MALIKO.region]]) {
+    const b = document.createElement('button');
+    b.innerHTML = `${name}<small>${sub}</small>`;
+    b.addEventListener('click', () => { setSpot(key); b.blur(); });
+    spotButtons[key] = b;
+    spotBox.appendChild(b);
+  }
+  showSpot = () => { for (const k in spotButtons) spotButtons[k].classList.toggle('on', k === ui.spot); };
+  showSpot();
+  $('btnToStart').addEventListener('click', (e) => { toStart(); e.target.blur(); });
+  $('resultAgain').addEventListener('click', () => toStart());
+  $('resultOn').addEventListener('click', () => $('result').classList.remove('show'));
   const pre = $('presets');
   for (const p of PRESETS) {
     const b = document.createElement('button');
@@ -193,9 +317,19 @@ function buildPanel() {
     discButtons[key] = b;
     discBox.appendChild(b);
   }
+  const sizeBox = $('wingSizes'), sizeButtons = [];
+  for (const area of WING_SIZES) {
+    const b = document.createElement('button');
+    b.innerHTML = `${de(area)}<small>m²</small>`;
+    b.addEventListener('click', () => { setWingSize(area); rider.setWingSize(area); showDiscipline(); b.blur(); });
+    sizeButtons.push([area, b]);
+    sizeBox.appendChild(b);
+  }
   showDiscipline = () => {
     for (const k in discButtons) discButtons[k].classList.toggle('on', k === env.discipline);
+    for (const [area, b] of sizeButtons) b.classList.toggle('on', area === FOIL.wingArea);
     const sup = env.discipline === 'sup';
+    $('wingSizeRow').style.display = sup ? 'none' : '';
     $('toolHelp').textContent = sup ? 'paddeln' : 'Parawing';
     $('tTool').textContent = sup ? 'Paddel' : 'Parawing';
     $('startsLabel').textContent = sup ? 'Paddle-ups' : 'Wasserstarts';
@@ -267,21 +401,43 @@ function applyRatio(ratio) {
 }
 function setQuality(key) {
   quality = key;
-  if (key === 'auto') Object.assign(auto, { ratio: QUALITY.auto.ratio, low: 0, high: 0, check: 0, noGain: 0, capped: false });
+  if (key === 'auto') Object.assign(auto, { phase: 'res', note: '', meshTried: false, ratio: QUALITY.auto.ratio, max: QUALITY.auto.ratio, low: 0, high: 0, check: 0, noGain: 0 });
   applyRatio(QUALITY[key].ratio);
-  ocean.setDetail(QUALITY[key].segments);
+  ocean.setDetail(QUALITY[key].segments, QUALITY[key].far);
   ocean.setDetailRes(renderer, QUALITY[key].detail);
   showQuality();
 }
 // Einmal je Sekunde: Auflösung senken, wenn die Bildrate zu niedrig ist, und vorsichtig wieder anheben.
 // Bringt das Senken nichts (Bildrate vom Gerät gedeckelt, etwa im Stromsparmodus), bleibt die Auflösung.
+const COARSE_SEGMENTS = isTouch ? 224 : 320;
 function adaptQuality(fps, now) {
-  if (quality !== 'auto' || auto.capped || document.hidden) return;
+  if (quality !== 'auto' || auto.phase === 'capped' || document.hidden) return;
+
+  // Nach einer Änderung zwei bis drei Sekunden später prüfen, ob sie etwas gebracht hat
   if (auto.check > 0 && --auto.check === 0) {
+    if (auto.phase === 'mesh') {
+      if (fps >= auto.fpsBefore * 1.12) {
+        auto.phase = 'res'; auto.noGain = 0;      // das gröbere Netz hilft: behalten
+      } else {
+        ocean.setDetail(QUALITY.auto.segments, QUALITY.auto.far);   // hilft auch nicht: das Gerät begrenzt die Bildrate selbst
+        auto.phase = 'capped';
+        auto.note = fps > 26 && fps < 34 ? 'vom Gerät auf 30 begrenzt' : 'begrenzt';
+      }
+      return;
+    }
     if (fps < auto.fpsBefore * 1.08) {
-      if (++auto.noGain >= 2) { auto.capped = true; auto.ratio = QUALITY.auto.ratio; applyRatio(auto.ratio); return; }
+      if (++auto.noGain >= 2) {
+        // Weniger Auflösung bringt nichts. Auflösung zurücksetzen und einmal ein gröberes Netz versuchen.
+        auto.ratio = QUALITY.auto.ratio; applyRatio(auto.ratio);
+        if (auto.meshTried) { auto.phase = 'capped'; auto.note = fps > 26 && fps < 34 ? 'vom Gerät auf 30 begrenzt' : 'begrenzt'; return; }
+        auto.meshTried = true; auto.phase = 'mesh'; auto.fpsBefore = fps; auto.check = 3;
+        ocean.setDetail(COARSE_SEGMENTS);
+        return;
+      }
     } else auto.noGain = 0;
   }
+  if (auto.phase !== 'res') return;
+
   if (fps < 48) {
     auto.high = 0;
     if (++auto.low >= 2 && auto.ratio > 0.65) {
@@ -301,6 +457,7 @@ let showDiscipline = () => {};
 function setDiscipline(key) {
   env.discipline = key;
   ui.wing = false;
+  rider.setBoard(key);
   showDiscipline();
 }
 function setToggle(name, on) {
@@ -316,20 +473,26 @@ const CAMS = [
   { dist: 9.5, height: 4.4, look: 9, lookY: 0.4 },
   { dist: 16, height: 9, look: 12, lookY: 0 },
   { dist: 5.5, height: 2.3, look: 10, lookY: 0.8 },
+  { dist: 2.9, height: 1.85, look: 30, lookY: 1.3 }, // Schulterblick auf Augenhöhe: so groß wirken die Wellen vom Brett aus
+  // Blick auf den Fahrer: schräg von vorn und von der Seite. Negativer Abstand = vor dem Brett, side = nach rechts.
+  // follow: wie schnell die Kamera Kurven mitdreht; nah am Fahrer muss das zügig gehen, sonst läuft er aus dem Bild
+  { dist: -3.1, side: 2.0, height: 1.4, look: 0, lookY: 0.9, follow: 9 },
+  { dist: 0.3, side: 4.6, height: 1.0, look: 0, lookY: 0.8, follow: 9 },
 ];
-const cam = { fov: 58, heading: 0, y: 0, dist: CAMS[0].dist, height: CAMS[0].height, look: CAMS[0].look, lookY: CAMS[0].lookY };
+const cam = { fov: 58, heading: 0, y: 0, side: 0, dist: CAMS[0].dist, height: CAMS[0].height, look: CAMS[0].look, lookY: CAMS[0].lookY };
 
 function updateCamera(dt) {
   const p = CAMS[ui.cam];
   const k = Math.min(1, dt * 3);
   cam.dist += (p.dist - cam.dist) * k; cam.height += (p.height - cam.height) * k;
   cam.look += (p.look - cam.look) * k; cam.lookY += (p.lookY - cam.lookY) * k;
+  cam.side += ((p.side || 0) - cam.side) * k;
   let dh = s.heading - cam.heading;
   dh = Math.atan2(Math.sin(dh), Math.cos(dh));
-  cam.heading += dh * Math.min(1, dt * 2.4);
+  cam.heading += dh * Math.min(1, dt * (p.follow || 2.4));
   cam.y += (s.y - cam.y) * Math.min(1, dt * 2.5);
   const fx = Math.sin(cam.heading), fz = -Math.cos(cam.heading);
-  const cx = -fx * cam.dist, cz = -fz * cam.dist;
+  const cx = -fx * cam.dist - fz * cam.side, cz = -fz * cam.dist + fx * cam.side;
   let cy = cam.y + cam.height;
   waves.locate(s.x + cx, s.z + cz, s.t, q, 2);
   cy = Math.max(cy, q.h + 1.2);
@@ -338,9 +501,16 @@ function updateCamera(dt) {
   if (Math.abs(camera.fov - cam.fov) > 0.02) { camera.fov = cam.fov; camera.updateProjectionMatrix(); }
   camera.position.set(cx, cy, cz);
   camera.lookAt(fx * cam.look, cam.y + cam.lookY, fz * cam.look);
+  // Zum Begutachten der Modelle: feste Kamera relativ zum Fahrer (über die Konsole gesetzt)
+  if (debug.inspect) {
+    const v = debug.inspect;
+    camera.position.set(v[0], s.y + v[1], v[2]);
+    camera.lookAt(v[3] || 0, s.y + (v[4] || 0), v[5] || 0);
+  }
 }
 
 // --- Anzeigen ---------------------------------------------------------------
+let mapTimer = 0;
 let varioSmooth = 0, hudTimer = 0, fpsFrames = 0, fpsTime = 0, fpsWorst = 0, statusText = '';
 function setStatus(html) {
   if (html === statusText) return;
@@ -355,6 +525,19 @@ function updateHud(dt) {
   hudTimer -= dt;
   if (hudTimer > 0) return;
   hudTimer = 0.08;
+  if (spot) {
+    mapTimer -= 0.08;
+    if (mapTimer <= 0) {
+      mapTimer = 0.25;
+      const cv = $('mapCanvas');
+      const w = Math.round(cv.clientWidth * Math.min(window.devicePixelRatio || 1, 2));
+      if (w > 0 && cv.width !== w) { cv.width = w; cv.height = Math.round(w / spot.mapAspect); }
+      if (cv.width > 0) spot.drawMap(cv, s, course.track);
+      const bear = spot.bearingToFinish(s);
+      $('mapDist').textContent = `Ziel ${de(spot.distanceToFinish(s) / 1000)} km · ${Math.abs(bear) < 3 ? 'voraus' : de(Math.abs(bear), 0) + '° ' + (bear > 0 ? 'rechts' : 'links')}`;
+      $('mapTime').textContent = clock(course.time);
+    }
+  }
   $('speed').firstChild.nodeValue = de(s.speed / KN);
   $('dist').textContent = de(Math.max(run.startZ - s.z, 0), 0) + ' m';
   const ft = Math.floor(run.foilTime);
@@ -371,7 +554,8 @@ function updateHud(dt) {
   $('staminaFill').style.width = (s.stamina * 100).toFixed(0) + '%';
   $('staminaFill').style.background = s.stamina < 0.2 ? 'var(--bad)' : 'var(--accent)';
   $('burstFill').style.width = (s.burst * 100).toFixed(0) + '%';
-  $('pumpState').textContent = s.pumping ? 'pumpt' : s.paddlePhase >= 0 ? 'paddelt' : s.wing ? `Parawing ${de(s.wingLoad, 0)} N` : '';
+  const doing = s.pumping && s.paddlePhase >= 0 ? 'pumpt + paddelt' : s.pumping ? 'pumpt' : s.paddlePhase >= 0 ? 'paddelt' : '';
+  $('pumpState').textContent = doing ? `${s.exhausted ? 'erschöpft' : doing} · ${de(s.powerNow, 0)} W` : s.wing ? `Parawing ${de(s.wingLoad, 0)} N` : `${de(s.powerNow, 0)} W`;
 
   const v = clamp(varioSmooth / 1.5, -1, 1);
   const fill = $('varioFill');
@@ -384,7 +568,9 @@ function updateHud(dt) {
   $('heightMark').style.top = (100 - hRel * 100) + '%';
   $('heightVal').textContent = de(Math.max(s.clear, 0) * 100, 0) + ' cm';
 
-  if (s.mode === 'water') {
+  if (spot && course.aground > 0) setStatus(course.reefHit ? 'Aufs Riff gelaufen<small>Zu flach für das Foil. In tieferes Wasser drehen und neu anfahren</small>' : 'Auf Grund gelaufen<small>Vom Ufer wegdrehen und neu anfahren</small>');
+  else if (spot && course.inSurf > 0) setStatus('Von der Brandung erwischt<small>Hier brechen die Wellen. Weiter draußen bleiben oder zwischen den Sets durch</small>');
+  else if (s.mode === 'water') {
     const sup = env.discipline === 'sup';
     if (isTouch) setStatus(sup
       ? 'Brett liegt im Wasser<small>Paddel halten, mit einer Welle anfahren, dann pumpen · Neu: Neustart im Flug</small>'
@@ -399,26 +585,20 @@ function updateHud(dt) {
 }
 
 // --- Parawing: wohin er zieht und wie er steht -----------------------------
-const wingDir = new THREE.Vector3(0, 0.5, -1).normalize(), wingSpan = new THREE.Vector3(1, 0, 0);
-const wingLocal = new THREE.Vector3(), invMat = new THREE.Matrix4();
-const wT = new THREE.Vector3(), wS = new THREE.Vector3(), wW = new THREE.Vector3(), wF = new THREE.Vector3();
+const wingDir = new THREE.Vector3(0, 0.5, -1).normalize(), wingWind = new THREE.Vector3(0, 0, -1);
+const airLocal = new THREE.Vector3();
+const wingLocal = new THREE.Vector3(), chordLocal = new THREE.Vector3(), invMat = new THREE.Matrix4();
+const wT = new THREE.Vector3();
 function updateWingAim(dt) {
   // scheinbarer Wind (Richtung, in die er weht)
-  wW.set(env.windX - s.vx, 0, env.windZ - s.vz);
-  if (wW.lengthSq() < 0.01) wW.set(0, 0, -1);
-  wW.normalize();
+  wingWind.set(env.windX - s.vx, 0, env.windZ - s.vz);
+  if (wingWind.lengthSq() < 0.01) wingWind.set(0, 0, -1);
+  wingWind.normalize();
   // Zugrichtung: waagerechter Anteil der Flügelkraft, etwas nach oben
   wT.set(s.wingFx, 0, s.wingFz);
-  if (wT.lengthSq() < 1) wT.copy(wW); else wT.normalize();
+  if (wT.lengthSq() < 1) wT.copy(wingWind); else wT.normalize();
   wT.y = 0.55; wT.normalize();
-  // Spannweite: vor dem Wind quer (Bogen), im Flug hochkant (quer zu Zug und Wind)
-  wS.set(-wT.z, 0, wT.x).normalize();
-  wF.crossVectors(wT, wW);
-  if (wF.lengthSq() > 1e-4) { wF.normalize(); if (wF.y < 0) wF.negate(); wS.lerp(wF, s.wingFly).normalize(); }
-  const k = Math.min(1, dt * 4);
-  wingDir.lerp(wT, k).normalize();
-  if (wingSpan.dot(wS) < 0) wS.negate();
-  wingSpan.lerp(wS, k).normalize();
+  wingDir.lerp(wT, Math.min(1, dt * 4)).normalize();
 }
 
 // --- Gischt und Kielwasser ---------------------------------------------------
@@ -483,6 +663,7 @@ function frame(now) {
     if (ui.auto) ui.wing = !!inp.wing;
     run.time += DT;
     step(s, inp, DT, waves, env);
+    courseStep(DT);
     if (s.mode === 'foil') run.foilTime += DT;
     acc -= DT;
   }
@@ -490,20 +671,39 @@ function frame(now) {
   // Fahrer
   const g = rider.group;
   g.position.set(0, s.y - (s.mode === 'water' ? 0.04 : 0), 0);
-  g.rotation.set(s.pitch, -s.heading, -(s.bank + s.trim), 'YXZ');
-  let crouch = 0.22 + Math.abs(s.bank) * 0.45 + Math.max(0, FOIL.rideHeight - s.rideTarget) * 0.9;
-  if (s.pumping) crouch = 0.35 + 0.3 * Math.sin(s.pumpPhase);
-  if (s.paddlePhase >= 0) crouch = Math.max(crouch, s.mode === 'water' ? 0.5 : 0.9); // zum Wasser hinunterbeugen
-  else if (s.mode === 'water') crouch = env.discipline === 'sup' ? 0.35 : 0.85;
+  // Beim Pumpen wippt das Brett sichtbar um die Querachse
+  pumpVis += ((s.pumping && s.mode === 'foil' ? 1 : 0) - pumpVis) * Math.min(1, dtReal * 7);
+  // Beim Paddelschlag arbeitet das Brett mit: Beim Eintauchen drückt der vordere Fuß die Nase hinunter,
+  // beim Hochkommen wird der Fahrer leicht und die Nase kommt hoch.
+  strokeVis += ((s.paddlePhase >= 0 ? 1 : 0) - strokeVis) * Math.min(1, dtReal * 8);
+  const nose = -(s.mode === 'water' ? 0.08 : 0.03) * strokeVis * Math.cos(2 * Math.PI * (Math.max(s.paddlePhase, 0) - 0.04));
+  g.rotation.set(s.pitch + 0.07 * pumpVis * Math.cos(s.pumpPhase) + nose, -s.heading, -(s.bank + s.trim), 'YXZ');
+  // Im Gleiten aufrecht; in Kurven und wenn das Brett tief fliegt, geht der Fahrer in die Knie
+  let crouch = 0.1 + Math.abs(s.bank) * 1.25 + Math.max(0, FOIL.rideHeight - s.rideTarget) * 0.9;
+  if (s.pumping) crouch = 0.42 + 0.36 * Math.sin(s.pumpPhase);
+  if (s.paddlePhase >= 0) {
+    // Die Beine arbeiten im Takt des Schlags mit: beim Eintauchen in die Knie (der Fahrer fängt sich mit dem
+    // Paddel ab), im Zug strecken, beim Herausziehen leicht werden.
+    const down = 0.5 + 0.5 * Math.cos(2 * Math.PI * (s.paddlePhase - 0.04));
+    crouch = 0.14 + (s.pumping ? 0.56 : 0.46) * down + (s.mode === 'water' ? 0 : 0.14); // im Flug etwas tiefer, sonst gleich
+  }
+  else if (s.mode === 'water') crouch = env.discipline === 'sup' ? 0.22 : 0.85;
   updateWingAim(dtReal);
   g.updateMatrixWorld(true);
-  wingLocal.copy(wingDir).transformDirection(invMat.copy(g.matrixWorld).invert());
+  invMat.copy(g.matrixWorld).invert();
+  wingLocal.copy(wingDir).transformDirection(invMat);
+  chordLocal.copy(rider.chordWorld).transformDirection(invMat);
+  // Fahrtwind, wie ihn der Fahrer spürt (Richtung und Stärke im System des Bretts): bewegt die Kleidung
+  const airSpeed = Math.hypot(env.windX - s.vx, env.windZ - s.vz);
+  airLocal.set(env.windX - s.vx, 0, env.windZ - s.vz);
+  if (airSpeed > 1e-3) airLocal.transformDirection(invMat).multiplyScalar(airSpeed);
   rider.pose({
     dt: dtReal, crouch, lean: (s.bank + s.trim) / 0.6,
     tool: env.discipline === 'sup' ? 'paddle' : 'wing',
-    paddlePhase: s.paddlePhase, waterY: -s.clear, wingOn: s.wing, wingDir: wingLocal,
+    paddlePhase: s.paddlePhase, waterY: -s.clear, wingOn: s.wing, wingDir: wingLocal, wingChord: chordLocal,
+    air: airLocal, wingLoad: s.wingLoad / FOIL.wingHold, pumping: s.pumping, pumpPhase: s.pumpPhase, vy: s.vy, speed: s.speed, afloat: s.mode === 'water',
   });
-  rider.updateWing(wingDir, wingSpan);
+  rider.updateWing(wingDir, wingWind, dtReal);
   for (let i = 0; i < 4; i++) {
     const sp = rider.shadowPoints[i];
     tmp.copy(sp.p).applyMatrix4(g.matrixWorld);
@@ -512,6 +712,7 @@ function frame(now) {
 
   updateEffects(simDt);
   updateCamera(dtReal);
+  if (spot) spot.update(s);
   ocean.update(s.x, s.z, s.t);
   ocean.bake(renderer);
   sunLight.position.copy(ocean.sunDir).multiplyScalar(30);
@@ -523,7 +724,7 @@ function frame(now) {
     debug.fps = fpsFrames / fpsTime;
     debug.fpsMin = 1 / fpsWorst; fpsWorst = 0;
     adaptQuality(debug.fps, now / 1000);
-    $('fps').textContent = `${debug.fps.toFixed(0)} Bilder/s (min ${debug.fpsMin.toFixed(0)}) · ${renderer.domElement.width}×${renderer.domElement.height} · ${QUALITY[quality].name}`;
+    $('fps').textContent = `${debug.fps.toFixed(0)} Bilder/s (min ${debug.fpsMin.toFixed(0)}) · ${renderer.domElement.width}×${renderer.domElement.height} · ${QUALITY[quality].name}${quality === 'auto' && auto.note ? ' (' + auto.note + ')' : ''}${quality === 'auto' && ocean.segments !== QUALITY.auto.segments ? ' · grobes Netz' : ''}`;
     fpsFrames = 0; fpsTime = 0;
   }
   requestAnimationFrame(frame);
@@ -531,9 +732,11 @@ function frame(now) {
 
 // Zugriff für Tests in der Konsole
 const debug = {
+  inspect: null, rider, setSpot, toStart, course,
+  get spot() { return spot; },
   fps: 0, fpsMin: 0, waves, ocean, cond, view, ui, renderer, camera, touch, setQuality,
   get state() { return s; },
-  restart, applyConditions, setToggle, auto,
+  restart, applyConditions, setToggle, auto, adaptQuality,
   keys,
   // Rechnet die Physik ohne Bildausgabe vor (Sekunden, Eingabe oder 'auto')
   env, setDiscipline,
@@ -541,6 +744,7 @@ const debug = {
     for (let i = 0, n = Math.round(seconds / DT); i < n; i++) {
       const input = inp === 'auto' ? autopilotInput(ap, s, waves, env) : inp;
       step(s, input, DT, waves, env);
+      courseStep(DT);
       if (s.mode === 'foil') run.foilTime += DT;
       run.time += DT;
       if (typeof inp === 'object') ui.wing = !!inp.wing;

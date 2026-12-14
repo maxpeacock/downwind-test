@@ -65,6 +65,8 @@ export const DEFAULT_CONDITIONS = {
   seed: 7,
 };
 
+const SH = { ks: 1, lim: 1, brk: 0, depth: 99 };
+
 export class WaveField {
   constructor() {
     this.dx = new Float64Array(NT);
@@ -78,6 +80,11 @@ export class WaveField {
     this.B = new Float32Array(NT * 4);
     this.chop = 0.8;
     this.nSmooth = NG;
+    // Wassertiefe an einem Ort in Metern (setzt ein Spot mit Riff); null = überall tiefes Wasser
+    this.depthAt = null;
+    // Rückstand des Swells über flachem Grund als Phasenwinkel (siehe spot.js); null = keiner
+    this.lagAt = null;
+    this.kSwell = 0.04; this.hsSwell = 0.6; this.swellSum = 0.3;
     this.stats = {};
     this.configure(DEFAULT_CONDITIONS);
   }
@@ -182,6 +189,8 @@ export class WaveField {
       if (i < NG) { wVar += e * this.omega[i] * this.omega[i]; mssGeo += e * this.k[i] * this.k[i]; }
     }
     const kp = (wp * wp) / G;
+    this.kSwell = (wS * wS) / G; this.hsSwell = c.swellH;
+    this.swellSum = 0; for (let j = 0; j < NS; j++) this.swellSum += this.amp[j];
     this.stats = {
       windMs: U,
       hs: 4 * Math.sqrt(m0),
@@ -231,29 +240,83 @@ export class WaveField {
     }
   }
 
+  // Flachwasser: wie der Grund die Wellen in der Wassertiefe d verändert.
+  //  ks  = Aufsteilen des Swells (lange Wellen werden über flachem Grund höher),
+  //  lim = Dämpfung aller Wellen, sobald sie höher wären, als das Wasser tragen kann (sie brechen),
+  //  brk = wie nah die See dort an dieser Grenze ist (0 = frei, 1 = Brandung).
+  // Der Shader rechnet dieselben Formeln (ocean.js), damit Bild und Physik übereinstimmen.
+  shoal(d, o) {
+    const ks = Math.min(Math.max(0.707 * Math.pow(Math.max(this.kSwell * d, 1e-3), -0.25), 1), 2);
+    const hsLoc = Math.hypot(this.hsSwell * ks, this.stats.hsWind);
+    const sat = hsLoc / Math.max(0.6 * d, 1e-3);
+    const u = Math.min(Math.max((sat - 0.9) / 0.6, 0), 1);
+    o.ks = ks; o.lim = Math.min(1, 1 / sat); o.brk = u * u * (3 - 2 * u); o.depth = d;
+    return o;
+  }
+
+  // Bricht die Welle, die gerade über diesen Ort läuft? re/im: Summe der Swell-Anteile als Zeiger (ohne
+  // Flachwasser-Faktoren). Ihre Länge sagt, wie groß die Welle im Set gerade ist; große Wellen brechen
+  // weiter draußen als kleine. Der Shader rechnet dasselbe.
+  breaking(re, im, sh) {
+    const hw = 2 * Math.hypot(re, im) * sh.ks + 0.4 * this.stats.hsWind;
+    const u = Math.min(Math.max((hw / Math.max(0.78 * sh.depth, 1e-3) - 0.7) / 0.3, 0), 1);
+    return u * u * (3 - 2 * u);
+  }
+
   // Findet zum Weltpunkt (x, z) den unverschobenen Punkt (x0, z0) der Trochoidenfläche
   // und liefert die Wasserhöhe h sowie die geglättete Höhe hs (nur längere Wellen).
+  // Mit Riff zusätzlich: lim, brk, depth (siehe shoal) und surf (0..1): wie stark hier gerade Weißwasser läuft.
   locate(x, z, t, out, iterations = 4) {
     const { dx, dz, k, amp, omega, phi } = this;
     const Q = this.chop;
-    let x0 = x, z0 = z;
+    const reef = this.depthAt, lagAt = this.lagAt;
+    let fS = 1, fW = 1, lagK = 0, qS = Q; // Faktoren auf Swell und Windsee, Rückstand je Wellenzahl, Zuspitzung des Swells
+    let x0 = x, z0 = z, re = 0, im = 0;
+    const flat = () => {
+      this.shoal(reef(x0, z0), SH); fS = SH.ks * SH.lim; fW = SH.lim;
+      lagK = lagAt ? lagAt(x0, z0) / this.kSwell : 0;
+    };
     for (let it = 0; it < iterations; it++) {
+      if (reef) flat();
       let ox = 0, oz = 0;
+      re = 0; im = 0;
       for (let i = 0; i < NG; i++) {
-        const s = Math.sin(k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i]);
-        const d = Q * amp[i] * s;
+        let d;
+        if (i < NS) {
+          const th = k[i] * (dx[i] * x0 + dz[i] * z0 + lagK) - omega[i] * t + phi[i], s = Math.sin(th);
+          re += amp[i] * Math.cos(th); im += amp[i] * s;
+          d = qS * amp[i] * fS * s;
+        } else d = Q * amp[i] * fW * Math.sin(k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i]);
         ox -= dx[i] * d; oz -= dz[i] * d;
       }
       x0 = x - ox; z0 = z - oz;
+      // Brechende Wellen sind vorn steiler: der Swell wird dort stärker zugespitzt
+      if (reef) qS = Q * (1 + 2 * this.breaking(re, im, SH));
     }
+    // Der Shader liest Tiefe und Rückstand am unverschobenen Punkt; hier genauso
+    if (reef) flat();
     let h = 0, hs = 0;
+    re = 0; im = 0;
     const ns = this.nSmooth;
     for (let i = 0; i < NG; i++) {
-      const v = amp[i] * Math.cos(k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i]);
+      let v;
+      if (i < NS) {
+        const th = k[i] * (dx[i] * x0 + dz[i] * z0 + lagK) - omega[i] * t + phi[i], c = Math.cos(th);
+        re += amp[i] * c; im += amp[i] * Math.sin(th);
+        v = amp[i] * fS * c;
+      } else v = amp[i] * fW * Math.cos(k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i]);
       h += v;
       if (i < ns) hs += v;
     }
     out.x0 = x0; out.z0 = z0; out.h = h; out.hs = hs;
+    out.lim = reef ? SH.lim : 1; out.brk = reef ? SH.brk : 0; out.depth = reef ? SH.depth : 99;
+    out.surf = 0;
+    if (reef) {
+      // Weißwasser: vorn am Kamm am dichtesten, dahinter läuft es aus (wie im Shader)
+      const ph = Math.atan2(im, re);
+      const front = ph > 0 ? Math.min(Math.max((0.9 - ph) / 0.7, 0), 1) : Math.exp(0.55 * ph);
+      out.surf = this.breaking(re, im, SH) * front;
+    }
     return out;
   }
 
@@ -261,9 +324,15 @@ export class WaveField {
   velocity(x0, z0, t, depth, out) {
     const { dx, dz, k, amp, omega, phi } = this;
     let ux = 0, uy = 0, uz = 0;
+    let fS = 1, fW = 1;
+    let lagK = 0;
+    if (this.depthAt) {
+      this.shoal(this.depthAt(x0, z0), SH); fS = SH.ks * SH.lim; fW = SH.lim;
+      if (this.lagAt) lagK = this.lagAt(x0, z0) / this.kSwell;
+    }
     for (let i = 0; i < NG; i++) {
-      const th = k[i] * (dx[i] * x0 + dz[i] * z0) - omega[i] * t + phi[i];
-      const aw = amp[i] * omega[i] * Math.exp(-k[i] * depth);
+      const th = k[i] * (dx[i] * x0 + dz[i] * z0 + (i < NS ? lagK : 0)) - omega[i] * t + phi[i];
+      const aw = amp[i] * (i < NS ? fS : fW) * omega[i] * Math.exp(-k[i] * depth);
       const c = aw * Math.cos(th);
       ux += dx[i] * c; uz += dz[i] * c;
       uy += aw * Math.sin(th);

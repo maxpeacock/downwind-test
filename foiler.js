@@ -40,10 +40,16 @@ export const FOIL = {
   pumpPower: 320,    // Dauerleistung beim Pumpen (W)
   pumpBurst: 400,    // zusätzliche Leistung im Antritt (W), nach Gefühl gewählt
   pumpThrustMax: 115, // größter Schub aus dem Pumpen (N), begrenzt die Wirkung bei wenig Fahrt
+  pumpWater: 0.3,     // Anteil davon, der mit dem Brett im Wasser ankommt (beim Anpaddeln)
   burstSeconds: 4,   // so lange reicht der Antritt
   burstRecover: 10,  // Erholung des Antritts (s)
-  pumpSeconds: 22,   // Ausdauer bei 400 W (s)
-  recoverSeconds: 50,
+  // Ausdauer nach dem Modell aus der Sportwissenschaft: Eine Dauerleistung lässt sich beliebig lange
+  // halten. Alles darüber zehrt an einer Reserve, die sich unterhalb der Dauerleistung wieder füllt.
+  // Ist die Reserve leer, bleibt nur noch die Dauerleistung.
+  criticalPower: 160, // Dauerleistung (W)
+  reserveMax: 11000,  // Reserve oberhalb der Dauerleistung (J)
+  cruisePower: 70,    // Grundaufwand, um auf dem Foil das Gleichgewicht zu halten (W)
+  restPower: 30,      // Grundaufwand im Wasser (W)
   bankMax: 0.52,     // größte Schräglage (rad), je Foil
   bankRate: 1.7,     // Rollgeschwindigkeit (rad/s), je Foil
   bankGain: 4.5,     // Ansprechen auf die Lenkung (1/s), je Foil
@@ -63,6 +69,10 @@ export const FOIL = {
   waterDrag: 13,     // N je (m/s)^2 im Verdrängermodus
   key: 'mittel',
 };
+
+// Größen des Parawings (m^2). Größere Flügel für wenig Wind, kleinere für viel.
+export const WING_SIZES = [2.8, 3.5, 4.2, 5.0];
+export function setWingSize(area) { FOIL.wingArea = area; }
 
 export function setFoil(key) {
   const f = FOILS[key];
@@ -89,7 +99,8 @@ export function createState(heading = 0, speed = 7) {
     heading, bank: 0,
     mode: 'foil',     // 'foil' = fliegt, 'water' = Brett liegt im Wasser
     speedW: 0,        // Geschwindigkeit im Wassermodus
-    stamina: 1, burst: 1, pumpPhase: 0, pumping: false, pumpPowerNow: 0, wing: false,
+    stamina: 1, reserve: FOIL.reserveMax, powerNow: 0, exhausted: false,
+    burst: 1, pumpPhase: 0, pumping: false, pumpPowerNow: 0, wing: false,
     rideTarget: FOIL.rideHeight,
     trim: 0,          // Schräglage, mit der das Foil den Seitenzug des Parawings hält
     paddleT: -1, paddlePhase: -1, strokes: 0, starts: 0,
@@ -133,42 +144,64 @@ function wingForce(wax, waz, hx, hz, out) {
   return out;
 }
 
+const PUMP_CATCH = 0.04, PUMP_PUSH = 0.52; // Schlagphase, in der die Beine tief sind, und Dauer des Streckens
+
 export function step(s, inp, dt, waves, env) {
   const P = FOIL, m = P.mass, t = s.t;
 
-  // Pumpen: die ersten Sekunden sind kräftig (Antritt), danach bleibt die Dauerleistung.
-  const pumping = !!inp.pump && s.stamina > 0.02;
-  let pumpPower = 0;
+  // Paddeln: einzelne Schläge; ein begonnener Schlag wird zu Ende geführt.
+  const cycle = 1 / P.paddleCadence;
+  const wantPaddle = !!inp.paddle;
+  if (s.paddleT < 0 && wantPaddle) { s.paddleT = 0; s.strokes++; }
+  let paddleThrust = 0;
+  const paddling = s.paddleT >= 0;
+
+  // Pumpen: die ersten Sekunden sind kräftig (Antritt), danach bleibt die normale Pumpleistung.
+  // Beim Anpaddeln aus dem Wasser gehören die Beine zum Schlag: Wer paddelt, pumpt im selben Takt mit.
+  const legs = paddling && s.mode === 'water';
+  const pumping = !!inp.pump || legs;
+  let pumpPower = 0, pumpPulse = 1;
   if (pumping) {
     pumpPower = P.pumpPower + P.pumpBurst * s.burst;
     s.burst = Math.max(0, s.burst - dt / P.burstSeconds);
-    s.pumpPhase += dt * Math.PI * 2 * (1.4 + 0.5 * s.burst);
+    if (paddling) {
+      // Takt vom Schlag: beim Eintauchen tief in den Knien, bis zum Herausziehen gestreckt.
+      // Der Schub der Beine kommt als Stoß in dieser Streckphase, im Mittel so viel wie beim gleichmäßigen Pumpen.
+      const ph = s.paddleT / cycle;
+      s.pumpPhase = Math.PI / 2 + 2 * Math.PI * (ph - PUMP_CATCH);
+      const w = (ph - PUMP_CATCH) / PUMP_PUSH;
+      pumpPulse = w > 0 && w < 1 ? (2 * Math.sin(Math.PI * w) ** 2) / PUMP_PUSH : 0;
+    } else s.pumpPhase += dt * Math.PI * 2 * (1.4 + 0.5 * s.burst);
   } else {
     s.burst = Math.min(1, s.burst + dt / P.burstRecover);
   }
 
-  // Paddeln: einzelne Schläge; ein begonnener Schlag wird zu Ende geführt.
-  const cycle = 1 / P.paddleCadence;
-  const wantPaddle = !!inp.paddle && s.stamina > 0.02;
-  if (s.paddleT < 0 && wantPaddle) { s.paddleT = 0; s.strokes++; }
-  let paddleThrust = 0;
-  const paddling = s.paddleT >= 0;
+  // Ausdauer: gewünschte Leistung gegen Dauerleistung und Reserve abgleichen
+  const basePower = s.mode === 'foil' ? P.cruisePower : P.restPower;
+  const wanted = pumpPower + (paddling ? P.paddlePower : 0);
+  let share = 1; // Anteil der gewünschten Leistung, den der Fahrer noch aufbringt
+  if (s.reserve <= 0 && basePower + wanted > P.criticalPower) share = Math.max(0, P.criticalPower - basePower) / wanted;
+  const powerNow = basePower + wanted * share;
+  if (powerNow > P.criticalPower) s.reserve = Math.max(0, s.reserve - (powerNow - P.criticalPower) * dt);
+  else s.reserve = Math.min(P.reserveMax, s.reserve + ((P.criticalPower - powerNow) * (P.reserveMax - s.reserve) / P.reserveMax) * dt);
+  s.stamina = s.reserve / P.reserveMax;
+  s.powerNow = powerNow;
+  s.exhausted = share < 1;
+  pumpPower *= share;
+
   if (paddling) {
     const ph = s.paddleT / cycle;
     if (ph < P.paddleDuty) {
       const mean = Math.min(P.paddlePower / Math.max(s.speed, 1.5), P.paddleForceMax)
         * Math.max(0, 1 - (s.speed / P.paddleBladeSpeed) ** 2);
       const sn = Math.sin((Math.PI * ph) / P.paddleDuty);
-      paddleThrust = (mean * sn * sn * 2) / P.paddleDuty; // Mittel über den ganzen Schlag = mean
+      paddleThrust = (share * mean * sn * sn * 2) / P.paddleDuty; // Mittel über den ganzen Schlag = mean
     }
     s.paddleT += dt;
     if (s.paddleT >= cycle) { if (wantPaddle) { s.paddleT = 0; s.strokes++; } else s.paddleT = -1; }
   }
   s.paddlePhase = s.paddleT < 0 ? -1 : s.paddleT / cycle;
 
-  const effort = pumpPower + (paddling ? P.paddlePower : 0);
-  if (effort > 0) s.stamina = Math.max(0, s.stamina - (dt / P.pumpSeconds) * (effort / 400));
-  else s.stamina = Math.min(1, s.stamina + dt / P.recoverSeconds);
   s.pumping = pumping;
   s.pumpPowerNow = pumpPower;
   s.wing = !!inp.wing;
@@ -194,7 +227,7 @@ export function step(s, inp, dt, waves, env) {
   waves.locate(s.x, s.z, t, qa);
 
   if (s.mode === 'water') {
-    stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust);
+    stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust, pumpPulse);
     s.t += dt;
     return s;
   }
@@ -291,7 +324,7 @@ export function step(s, inp, dt, waves, env) {
 
 // Brett liegt im Wasser: es treibt mit der Oberfläche. Paddel, Parawing, Pumpen und die Wellenneigung
 // können es wieder auf Abhebegeschwindigkeit bringen.
-function stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust) {
+function stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust, pumpPulse = 1) {
   const P = FOIL, m = P.mass, t = s.t;
   s.heading += clamp(inp.steer, -1, 1) * 0.9 * dt;
   const hx = Math.sin(s.heading), hz = -Math.cos(s.heading);
@@ -307,7 +340,7 @@ function stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust) {
   F -= P.waterDrag * (1 - 0.5 * lifted) * urel * Math.abs(urel);
   F += airX * hx + airZ * hz;
   F += paddleThrust;
-  if (pumpPower > 0) F += 0.6 * Math.min(pumpPower / Math.max(u, 2), P.pumpThrustMax);
+  if (pumpPower > 0) F += P.pumpWater * pumpPulse * Math.min(pumpPower / Math.max(u, 2), P.pumpThrustMax);
 
   s.speedW = u + (F / m) * dt;
   s.x += hx * s.speedW * dt; s.z += hz * s.speedW * dt;
@@ -322,7 +355,10 @@ function stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust) {
   s.clear = s.y - qa.h; s.depth = P.mast - s.clear;
   s.vario = 0; s.cl = 0; s.touching = true; s.breached = false;
 
-  if (urel > P.takeoffSpeed) {
+  // Abheben: Wenn der Fahrer sich im Schlag streckt und leicht macht, kommt die Nase hoch und das Foil
+  // löst sich etwas früher vom Wasser.
+  const light = Math.min((pumpPower > 0 ? pumpPulse : 0) * PUMP_PUSH / 2, 1);
+  if (urel > P.takeoffSpeed * (1 - 0.06 * light)) {
     s.mode = 'foil';
     s.y = qa.h + 0.06;
     s.vy = 0.9;

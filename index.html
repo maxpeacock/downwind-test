@@ -52,6 +52,7 @@
   button.on { background: rgba(242, 194, 48, 0.28); border-color: var(--accent); }
   .foils { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 4px; }
   .foils.three { grid-template-columns: 1fr 1fr 1fr; }
+  .foils.four { grid-template-columns: 1fr 1fr 1fr 1fr; }
   .foils button small { display: block; font-size: 11px; color: var(--dim); }
   .slider { margin-top: 9px; }
   .slider label { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--dim); }
@@ -74,9 +75,23 @@
   /* --- Bedienung per Berührung ------------------------------------------------ */
   #errors { display: none; position: fixed; left: 8px; right: 8px; bottom: 8px; z-index: 20; margin: 0; padding: 10px; max-height: 45vh; overflow: auto;
     background: rgba(120, 20, 10, 0.92); color: #fff; font: 12px/1.35 ui-monospace, Menlo, monospace; white-space: pre-wrap; border-radius: 10px; -webkit-user-select: text; user-select: text; }
+  #map { display: none; top: 14px; left: 250px; width: 250px; padding: 8px 10px; }
+  body.spot #map { display: block; }
+  #mapCanvas { width: 100%; display: block; border-radius: 6px; }
+  body.spot #status { left: 514px; }
+  #btnToStart { display: none; } body.spot #btnToStart { display: block; }
+  #result { display: none; }
+  #result.show { display: flex; position: fixed; inset: 0; z-index: 12; align-items: center; justify-content: center; background: rgba(4, 14, 22, 0.5); }
+  #result .card { position: static; width: min(340px, 86vw); text-align: center; padding: 18px; }
+  #result h1 { margin: 0 0 4px; font-size: 24px; }
+  #result p { margin: 0 0 10px; color: var(--dim); font-size: 13px; }
+  #resultRows { text-align: left; margin-bottom: 8px; }
+  #result button { display: block; width: 100%; margin-top: 8px; padding: 11px; font-size: 15px; font-weight: 600; }
   #touch, #start { display: none; }
   body.touch #touch { display: block; }
   body.touch #help { display: none; }
+  /* Der Unschärfe-Effekt hinter den Anzeigen kostet am Handy spürbar Rechenzeit */
+  body.touch .panel { backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(8, 20, 30, 0.74); }
   .tbtn { position: fixed; display: flex; flex-direction: column; align-items: center; justify-content: center;
     background: rgba(8, 20, 30, 0.5); border: 1.5px solid rgba(255, 255, 255, 0.35); border-radius: 16px;
     color: var(--text); font-size: 15px; font-weight: 600; padding: 0; touch-action: none; }
@@ -100,7 +115,12 @@
   body.touch #status small { font-size: 11.5px; }
   body.touch #settings { top: calc(8px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); max-height: calc(100vh - 16px); padding: 9px 12px; z-index: 5; }
   body.touch #fps { right: auto; left: 50%; transform: translateX(-50%); bottom: calc(6px + env(safe-area-inset-bottom)); }
+  body.touch #map { top: calc(8px + env(safe-area-inset-top)); left: calc(304px + env(safe-area-inset-left)); width: 190px; padding: 6px 8px; font-size: 11.5px; }
+  body.touch.spot #status { top: calc(118px + env(safe-area-inset-top)); left: calc(190px + env(safe-area-inset-left)); }
   @media (orientation: portrait) {
+    /* Hochformat: Karte oben im Himmel neben der Neu-Taste, damit sie Horizont und Zielmarke nicht verdeckt */
+    body.touch #map { top: calc(62px + env(safe-area-inset-top)); left: auto; right: calc(68px + env(safe-area-inset-right)); width: 150px; }
+    body.touch.spot #status { top: calc(190px + env(safe-area-inset-top)); left: 200px; right: 8px; }
     body.touch #gauges { top: calc(190px + env(safe-area-inset-top)); left: calc(8px + env(safe-area-inset-left)); }
     body.touch #status { top: calc(62px + env(safe-area-inset-top)); left: 190px; right: 66px; }
     body.touch #fps { bottom: calc(168px + env(safe-area-inset-bottom)); white-space: nowrap; }
@@ -136,7 +156,7 @@
   })();
 </script>
 <script type="importmap">
-{ "imports": { "three": "./three.module.js" } }
+{ "imports": { "three": "./three.module.js", "three/addons/loaders/GLTFLoader.js": "./GLTFLoader.js" } }
 </script>
 </head>
 <body>
@@ -168,12 +188,33 @@
 
 <div id="status" class="panel"></div>
 
+<div id="map" class="panel">
+  <canvas id="mapCanvas"></canvas>
+  <div class="row"><span id="mapDist"></span><b id="mapTime"></b></div>
+</div>
+
+<div id="result">
+  <div class="panel card">
+    <h1>Ziel erreicht</h1>
+    <p id="resultSpot"></p>
+    <div id="resultRows"></div>
+    <button id="resultAgain">Noch einmal</button>
+    <button id="resultOn">Weiterfahren</button>
+  </div>
+</div>
+
 <details id="settings" class="panel" open>
   <summary>Bedingungen</summary>
+  <div class="label"><span>Ort</span></div>
+  <div class="foils" id="spots"></div>
   <div id="seaStats"></div>
   <div class="presets" id="presets"></div>
   <div class="label"><span>Disziplin</span></div>
   <div class="foils" id="disciplines"></div>
+  <div id="wingSizeRow">
+    <div class="label"><span>Parawing-Größe</span></div>
+    <div class="foils four" id="wingSizes"></div>
+  </div>
   <div class="label"><span>Foil</span><span id="foilHint"></span></div>
   <div class="foils" id="foils"></div>
   <div id="sliders"></div>
@@ -184,6 +225,7 @@
     <button id="btnAuto" title="Taste K">Autopilot</button>
     <button id="btnCam" title="Taste C">Kamera</button>
     <button id="btnRestart" title="Taste R">Neustart</button>
+    <button id="btnToStart">Zum Start</button>
     <button id="btnTilt">Neigen: aus</button>
     <button id="btnInvert">Neigung umkehren</button>
   </div>
