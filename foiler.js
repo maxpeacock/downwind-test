@@ -32,6 +32,11 @@ export const FOIL = {
   mast: 0.85,        // Mastlänge (m)
   rideHeight: 0.55,  // Abstand Brett zu Wasser ohne Eingabe (m)
   rideLow: 0.14,     // tiefste Fahrt (Taste vor)
+  tipCover: 0.16,    // so viel Wasser hält der Fahrer in der Kurve über der oberen Flügelspitze (m)
+  turnLow: 0.1,      // tiefer als so nimmt der Fahrer das Brett in der Kurve nicht (m über dem Wasser)
+  tipCoverMin: 0.02, // mit weniger Wasser über der Spitze kippt er nicht weiter in die Kurve (m)
+  turnDive: 3.2,     // so viel schneller sinkt das Brett beim Einlenken (m/s zusätzlich)
+  turnLead: 0,       // wie weit das Absenken der angesteuerten Schräglage vorauseilt (0 = gar nicht, 1 = ganz). Vorauseilen ließ das Brett bei schnellen Lenkwechseln tief pendeln: der Fahrer wurde langsam und fiel öfter vom Foil.
   rideHigh: 0.72,    // höchste Fahrt (Taste zurück), der Flügel ist dann knapp unter der Oberfläche
   rhoW: 1025,
   rhoA: 1.2,
@@ -234,7 +239,9 @@ export function step(s, inp, dt, waves, env) {
 
   // --- Flug auf dem Foil ---------------------------------------------------
   const clear = s.y - qa.h;            // Brettunterseite über Wasser
-  const depth = P.mast - clear;        // Flügel unter Wasser
+  // Flügel unter Wasser. Der Mast steht fest auf dem Brett und kippt in der Kurve mit: Der Flügel hängt dann
+  // nur noch um Mastlänge mal Kosinus der Schräglage unter dem Brett (bei 46 Grad sind das 26 cm weniger).
+  const depth = P.mast * Math.cos(s.bank + s.trim) - clear;
   waves.velocity(qa.x0, qa.z0, t, Math.max(depth, 0), uw);
 
   const rx = s.vx - uw.x, ry = s.vy - uw.y, rz = s.vz - uw.z;
@@ -250,7 +257,18 @@ export function step(s, inp, dt, waves, env) {
   // Schräglage folgt der Steuerung. Dazu kommt die Lage, mit der das Foil den Seitenzug des
   // Parawings hält: der Fahrer lehnt sich gegen den Flügel, das Foil liefert die Gegenkraft.
   const bankCmd = clamp(inp.steer, -1, 1) * P.bankMax;
-  s.bank += clamp((bankCmd - s.bank) * P.bankGain * dt, -P.bankRate * dt, P.bankRate * dt);
+  // Der Fahrer legt sich nur so weit in die Kurve, wie die obere Flügelspitze bei der jetzigen Höhe des Bretts
+  // noch unter Wasser bleibt (tipCoverMin). Er geht also erst in die Knie und kippt dann: Das Brett sinkt,
+  // und mit ihm wächst die mögliche Schräglage. Spitze unter Wasser heißt
+  //   Mast * cos(Lage) - halbe Spannweite * sin(Lage) >= Höhe des Bretts + Überdeckung.
+  const halfSpan = 0.5 * Math.sqrt(P.AR * P.area), reach = Math.hypot(P.mast, halfSpan);
+  const leanMax = Math.acos(clamp((s.y - qa.hs + P.tipCoverMin) / reach, -1, 1)) - Math.atan2(halfSpan, P.mast);
+  // Begrenzt ist die ganze Schräglage, also Lenkanteil plus Trimm gegen den Zug des Parawings. Zieht der
+  // Flügel den Fahrer nach links, bleibt nach rechts entsprechend mehr Spielraum und nach links weniger.
+  // (Vorher wurde der Trimm auf beiden Seiten abgezogen: Mit offenem Parawing kam die Kurve vom Flügel weg
+  // nicht über rund 10 Grad hinaus.) Ein kleiner Rest an Lenkung bleibt in jede Richtung immer.
+  const bankHi = Math.max(leanMax - s.trim, 0.12), bankLo = Math.min(-leanMax - s.trim, -0.12);
+  s.bank += clamp((clamp(bankCmd, bankLo, bankHi) - s.bank) * P.bankGain * dt, -P.bankRate * dt, P.bankRate * dt);
   const trimT = Math.atan2(-wingLat, Math.max(m * G - airUp, 0.3 * m * G));
   s.trim += (trimT - s.trim) * Math.min(1, dt * 5);
   const lean = s.bank + s.trim;
@@ -265,10 +283,23 @@ export function step(s, inp, dt, waves, env) {
   // Eingabe vor = tiefer fliegen (Höhe wird zu Tempo), zurück = höher (Tempo wird zu Höhe).
   // Ohne Eingabe kehrt der Fahrer zur mittleren Höhe zurück.
   const pin = clamp(inp.pitch || 0, -1, 1);
-  const hCmd = P.rideHeight + (pin >= 0 ? (P.rideLow - P.rideHeight) * pin : (P.rideHeight - P.rideHigh) * pin);
-  s.rideTarget += clamp(hCmd - s.rideTarget, -1.4 * dt, 1.1 * dt);
+  let hCmd = P.rideHeight + (pin >= 0 ? (P.rideLow - P.rideHeight) * pin : (P.rideHeight - P.rideHigh) * pin);
+  // In der Kurve kommt die obere Flügelspitze der Oberfläche von zwei Seiten näher: Der gekippte Mast hebt den
+  // ganzen Flügel (Mastlänge mal Kosinus der Schräglage statt Mastlänge), und die Spitze steigt um die halbe
+  // Spannweite mal Sinus. Der Fahrer nimmt das Brett deshalb so tief, dass über der Spitze noch Wasser
+  // steht (tipCover); mit dem wendigen Foil bei voller Schräglage ist das kurz vor dem Aufsetzen. Nur wenn
+  // eine Welle darunter wegläuft, schaut die Spitze kurz heraus.
+  // Maßgeblich ist die jetzige Schräglage plus ein Stück der angesteuerten (turnLead): Der Fahrer geht etwas
+  // voraus in die Knie, senkt das Brett aber nicht schon beim ersten Lenkimpuls ganz ab.
+  const leanH = lean + P.turnLead * (bankCmd + s.trim - lean);
+  hCmd = Math.max(Math.min(hCmd, P.mast * Math.cos(leanH) - halfSpan * Math.abs(Math.sin(leanH)) - P.tipCover), P.turnLow);
+  // Lenkt der Fahrer stärker ein, als er gerade liegt, geht er zügig in die Knie: Das Brett sinkt schneller
+  // und folgt der Vorgabe straffer, damit das Einlenken nicht auf das Absenken warten muss.
+  const dive = clamp((Math.abs(bankCmd) - Math.abs(s.bank)) / 0.2, 0, 1) * clamp((s.rideTarget - hCmd) / 0.05, 0, 1);
+  s.rideTarget += clamp(hCmd - s.rideTarget, -(1.4 + P.turnDive * dive) * dt, 1.1 * dt);
   const yT = qa.hs + s.rideTarget + pumpOff;
-  const aCmd = clamp(36 * (yT - s.y) + 10.8 * (dhs - s.vy), -1.2 * G, 2.5 * G);
+  const stiff = 1 + 1.6 * dive * clamp((s.y - yT) / 0.1, 0, 1);
+  const aCmd = clamp(36 * stiff * (yT - s.y) + 10.8 * Math.sqrt(stiff) * (dhs - s.vy), -1.2 * G, 2.5 * G);
 
   const qS = 0.5 * P.rhoW * V * V * P.area;
   const sub = clamp(depth / 0.08, 0, 1);
@@ -352,7 +383,7 @@ function stepWater(s, inp, dt, waves, airX, airZ, pumpPower, paddleThrust, pumpP
   s.pitch *= Math.max(0, 1 - dt * 5);
   s.path += Math.abs(s.speedW) * dt;
   s.speed = Math.abs(s.speedW);
-  s.clear = s.y - qa.h; s.depth = P.mast - s.clear;
+  s.clear = s.y - qa.h; s.depth = P.mast * Math.cos(s.bank + s.trim) - s.clear;
   s.vario = 0; s.cl = 0; s.touching = true; s.breached = false;
 
   // Abheben: Wenn der Fahrer sich im Schlag streckt und leicht macht, kommt die Nase hoch und das Foil

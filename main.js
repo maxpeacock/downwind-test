@@ -8,6 +8,7 @@ import { createSpray } from './spray.js';
 import { createTouchControls } from './touch.js';
 import { createSpot } from './spot.js';
 import { MALIKO } from './maliko.js';
+import { RUEGEN } from './ruegen.js';
 
 const KN = 0.5144;
 const DT = 1 / 120;
@@ -75,7 +76,9 @@ let trailTimer = 0;
 const uq = {};
 // --- Orte ---------------------------------------------------------------------
 // "frei" ist das offene Meer ohne Land; ein Spot bringt Gelände, Strecke und eigene Bedingungen mit.
-const SPOTS = { frei: null, maliko: MALIKO };
+// Vorgaben in der Adresse (für Vorführungen):  ?ort=ruegen  Spot gleich wählen,  &auto  Autopilot an
+const params = new URLSearchParams(location.search);
+const SPOTS = { frei: null, maliko: MALIKO, ruegen: RUEGEN };
 const spotCache = {};
 let spot = null;
 const course = { time: 0, foilTime: 0, path: 0, starts: 0, restarts: 0, finished: false, track: [], trackTimer: 0, lastWater: [0, 0], aground: 0, reefHit: false, surf: 0, inSurf: 0 };
@@ -84,8 +87,29 @@ const surfQ = {};
 function toStart() {
   s.x = 0; s.z = 0;
   restart();
-  Object.assign(course, { time: 0, foilTime: 0, path: 0, starts: 0, restarts: 0, finished: false, track: [[s.x, s.z]], trackTimer: 0, lastWater: [s.x, s.z], aground: 0, reefHit: false, surf: 0, inSurf: 0 });
+  Object.assign(course, { time: 0, foilTime: 0, path: 0, starts: 0, restarts: 0, finished: false, track: [[s.x, s.z]], trackTimer: 0, lastWater: [s.x, s.z], aground: 0, reefHit: false, surf: 0, inSurf: 0, length: 0, partial: false });
   $('result').classList.remove('show');
+}
+// Auf der Karte angetippte Stelle: von dort fliegend weiterfahren. Liegt sie auf Land oder im Flachen, gilt
+// die nächste Stelle mit genug Wasser im Umkreis von 300 m (weiter nicht, sonst landet man hinter einer
+// Landzunge in einem Binnengewässer). Die Uhr läuft neu, gewertet wird nur die Reststrecke.
+const JUMP_DEPTH = 2.5;
+function jumpTo(x, z) {
+  if (!spot) return false;
+  const free = (px, pz) => !(spot.heightAt(px, pz) > 0.3) && spot.depthAt(px, pz) >= JUMP_DEPTH;
+  let tx = x, tz = z, found = free(x, z);
+  for (let r = 30; r <= 300 && !found; r += 30) {
+    for (let k = 0; k < 24; k++) {
+      const a = (k / 24) * 2 * Math.PI, px = x + r * Math.sin(a), pz = z + r * Math.cos(a);
+      if (free(px, pz)) { tx = px; tz = pz; found = true; break; }
+    }
+  }
+  if (!found) return false;
+  s.x = tx; s.z = tz;
+  restart();
+  Object.assign(course, { time: 0, foilTime: 0, path: 0, starts: 0, restarts: 0, finished: false, track: [[s.x, s.z]], trackTimer: 0, lastWater: [s.x, s.z], aground: 0, reefHit: false, surf: 0, inSurf: 0, length: Math.max(spot.distanceLeft(s) - spot.def.finish.radius, 1), partial: true });   // gewertet wird bis zum Rand des Zielkreises
+  $('result').classList.remove('show');
+  return true;
 }
 function setSpot(key) {
   if (spot) { scene.remove(spot.terrain, spot.marker); spot = null; }
@@ -95,6 +119,10 @@ function setSpot(key) {
     scene.add(spot.terrain, spot.marker);
     // Riff: dieselbe Tiefenkarte für Wellenrechnung, Bild und Autopilot
     waves.depthAt = spot.depthAt; waves.lagAt = spot.lagAt; env.depthAt = spot.depthAt; ocean.setReef(spot.depth);
+    ocean.setWater(spot.def.water);
+    waves.surfWind = spot.def.surfWind ?? 0.4;
+    waves.kamphuis = spot.def.breaker === 'kamphuis'; waves.incAt = spot.incAt;   // wie stark die Windsee über flachem Grund mitbricht
+    $('mapCredit').textContent = spot.def.credit || ''; $('credit2').textContent = spot.def.credit || '';
     Object.assign(cond, spot.def.conditions);
     sliderEls.forEach((f) => f());
     applyConditions();
@@ -102,18 +130,22 @@ function setSpot(key) {
     toStart();
   } else {
     document.body.classList.remove('spot');
-    waves.depthAt = null; waves.lagAt = null; env.depthAt = null; ocean.setReef(null);
+    $('credit2').textContent = '';
+    waves.depthAt = null; waves.lagAt = null; env.depthAt = null; ocean.setReef(null); ocean.setWater(null); waves.surfWind = 0.4; waves.kamphuis = false; waves.incAt = null;
     env.aim = 0;
     $('result').classList.remove('show');
   }
   showSpot();
+  showPresets();
 }
-let showSpot = () => {};
+let showSpot = () => {}, showPresets = () => {};
 
+const SURF_DEPTH = 1.3;   // erst in flacherem Wasser holt einen das Weißwasser vom Foil (m)
 // Je Rechenschritt: Strecke mitzählen, Land und Ziel prüfen
 function courseStep(dt) {
   if (!spot) return;
-  env.aim = Math.atan2(spot.finish.x - s.x, -(spot.finish.z - s.z));
+  const aimAt = spot.target(s);
+  env.aim = Math.atan2(aimAt.x - s.x, -(aimAt.z - s.z));
   // Grund: an Land, oder das Foil schlägt auf dem Riff auf (Unterkante des Foils tiefer als der Grund)
   const dep = spot.depthAt(s.x, s.z);
   const onLand = spot.heightAt(s.x, s.z) > 0.5, onReef = !onLand && s.y - FOIL.mast < -dep + 0.05;
@@ -124,11 +156,16 @@ function courseStep(dt) {
     course.aground = 3; course.reefHit = onReef; course.surf = 0;
   } else if (dep > 1.8) { course.lastWater[0] = s.x; course.lastWater[1] = s.z; }
   course.aground = Math.max(0, course.aground - dt);
-  // Brandung: Wer auf dem Foil in eine brechende Welle gerät, wird vom Weißwasser heruntergeholt
+  // Brandung: Brechende Kämme und das Weißwasser dahinter fährt man auf dem Foil durch, solange genug
+  // Wasser unter dem Flügel ist. Kritisch wird es erst im Flachen (Vorgabe des Nutzers: ab etwa 1,30 m
+  // Wassertiefe grenzwertig): Dort holt einen das Weißwasser herunter, wenn man länger darin bleibt, und
+  // je flacher, desto schneller.
   waves.locate(s.x, s.z, s.t, surfQ, 2);
-  course.surf = clamp(course.surf + (surfQ.surf > 0.5 ? dt : -2 * dt), 0, 2);
+  const washed = surfQ.surf > 0.5 && dep < SURF_DEPTH;
+  course.surf = clamp(course.surf + (washed ? dt : -2 * dt), 0, 2);
   course.inSurf = Math.max(0, course.inSurf - dt);
-  if (s.mode === 'foil' && course.surf > 0.35) {
+  const surfTime = 0.35 + 0.55 * clamp((dep - 0.7) / (SURF_DEPTH - 0.7), 0, 1);   // 0,9 s bei 1,30 m, 0,35 s ab 0,70 m
+  if (s.mode === 'foil' && course.surf > surfTime) {
     s.mode = 'water'; s.speedW = s.speed * 0.45; s.vx *= 0.45; s.vz *= 0.45; s.vy = 0; s.drops++;
     course.surf = 0; course.inSurf = 3;
   }
@@ -142,16 +179,16 @@ function courseStep(dt) {
 const clock = (sec) => { const t = Math.floor(sec); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
 function finishCourse() {
   course.finished = true;
-  const km = spot.courseLength / 1000, hours = course.time / 3600;
+  const length = course.partial ? course.length : spot.courseLength, km = length / 1000, hours = course.time / 3600;
   const rows = [
     ['Zeit', clock(course.time)],
     ['Schnitt', `${de(km / hours)} km/h (${de(km / hours / 1.852)} kn)`],
     ['Auf dem Foil', Math.round((100 * course.foilTime) / Math.max(course.time, 1)) + ' %'],
     [env.discipline === 'sup' ? 'Paddle-ups' : 'Wasserstarts', String(course.starts + s.starts)],
     ['Neustarts im Flug', String(course.restarts)],
-    ['Mehrstrecke', Math.round(100 * (course.path / spot.courseLength - 1)) + ' %'],
+    ['Mehrstrecke', Math.round(100 * (course.path / length - 1)) + ' %'],
   ];
-  $('resultSpot').textContent = `${spot.def.name} · ${de(km)} km`;
+  $('resultSpot').textContent = `${spot.def.name} · ${de(km)} km${course.partial ? ' (Teilstrecke ab Karte)' : ''}`;
   $('resultRows').innerHTML = rows.map(([a, b]) => `<div class="row"><span>${a}</span><b>${b}</b></div>`).join('');
   $('result').classList.add('show');
 }
@@ -203,9 +240,12 @@ function applyConditions() {
   ocean.setSun(view.sunAz, view.sunEl);
   scheduleEnvironment();
   const st = waves.stats;
+  // Windsee (entsteht aus Wind und Windstrecke) und Grundswell (die Regler unten) getrennt ausweisen;
+  // beide haben eigene Perioden, die Höhen addieren sich nicht einfach
   $('seaStats').innerHTML =
-    `Wellenhöhe <b>${de(st.hs)} m</b> · Periode <b>${de(st.tp)} s</b><br>` +
-    `Wellenlänge <b>${de(st.lambdaP, 0)} m</b> · Wellentempo <b>${de(st.cp / KN, 0)} kn</b>`;
+    `Wellenhöhe zusammen <b>${de(st.hs)} m</b><br>` +
+    `Windsee <b>${de(st.hsWind)} m</b> · <b>${de(st.tp)} s</b> · ${de(st.lambdaP, 0)} m lang · ${de(st.cp / KN, 0)} kn<br>` +
+    (cond.swellH > 0.05 ? `Grundswell <b>${de(cond.swellH)} m</b> · <b>${de(cond.swellT)} s</b> · ${de(st.swellLambda, 0)} m lang · ${de(st.swellC / KN, 0)} kn` : 'kein Grundswell');
 }
 
 // --- Eingabe ----------------------------------------------------------------
@@ -290,7 +330,7 @@ function buildPanel() {
     box.appendChild(wrap);
   }
   const spotBox = $('spots'), spotButtons = {};
-  for (const [key, name, sub] of [['frei', 'Offenes Meer', 'ohne Land'], ['maliko', MALIKO.name, MALIKO.region]]) {
+  for (const [key, name, sub] of [['frei', 'Offenes Meer', 'ohne Land'], ['maliko', MALIKO.name, MALIKO.region], ['ruegen', RUEGEN.name, RUEGEN.region]]) {
     const b = document.createElement('button');
     b.innerHTML = `${name}<small>${sub}</small>`;
     b.addEventListener('click', () => { setSpot(key); b.blur(); });
@@ -301,14 +341,40 @@ function buildPanel() {
   showSpot();
   $('btnToStart').addEventListener('click', (e) => { toStart(); e.target.blur(); });
   $('resultAgain').addEventListener('click', () => toStart());
+  // Anzeigen einklappen, damit beim Fahren wenig verdeckt ist: Ein Tipp auf die Anzeige lässt nur Tempo und
+  // Ausdauer stehen (und blendet Energie und Flughöhe aus), ein Tipp auf die Zeile unter der Karte klappt die
+  // Karte weg. Am Handy ist beides anfangs eingeklappt; die Wahl bleibt gespeichert.
+  const kept = (key, first) => { try { const v = localStorage.getItem(key); return v === null ? first : v === '1'; } catch (e) { return first; } };
+  const keep = (key, on) => { try { localStorage.setItem(key, on ? '1' : '0'); } catch (e) { /* ohne Speicher gilt es nur für diese Sitzung */ } };
+  document.body.classList.toggle('slim', kept('dw.slim', isTouch));
+  document.body.classList.toggle('mapMin', kept('dw.mapMin', isTouch));
+  $('hud').addEventListener('pointerdown', (e) => { e.preventDefault(); keep('dw.slim', document.body.classList.toggle('slim')); });
+  $('mapRow').addEventListener('pointerdown', (e) => { e.preventDefault(); keep('dw.mapMin', document.body.classList.toggle('mapMin')); mapTimer = 0; });
+  // Karte antippen: von dort weiterfahren; ohne Wasser in der Nähe blinkt der Rand kurz rot
+  $('mapCanvas').addEventListener('pointerdown', (e) => {
+    if (!spot) return;
+    e.preventDefault(); e.stopPropagation();
+    const box = e.currentTarget.getBoundingClientRect();
+    const p = spot.mapToGame((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
+    if (!jumpTo(p.x, p.z)) { const el = $('map'); el.classList.add('miss'); setTimeout(() => el.classList.remove('miss'), 450); }
+  });
   $('resultOn').addEventListener('click', () => $('result').classList.remove('show'));
-  const pre = $('presets');
-  for (const p of PRESETS) {
-    const b = document.createElement('button');
-    b.textContent = p.name;
-    b.addEventListener('click', () => { Object.assign(cond, p.c); sliderEls.forEach((f) => f()); applyConditions(); b.blur(); });
-    pre.appendChild(b);
-  }
+  // Vorgaben der Bedingungen: Hat der Ort eigene (def.presets), gelten die; sonst die allgemeinen und
+  // davor eine Schaltfläche, die zu den Bedingungen des Orts zurückführt.
+  showPresets = () => {
+    const pre = $('presets');
+    pre.textContent = '';
+    const add = (name, c) => {
+      const b = document.createElement('button');
+      b.textContent = name;
+      b.addEventListener('click', () => { Object.assign(cond, c); sliderEls.forEach((f) => f()); applyConditions(); b.blur(); });
+      pre.appendChild(b);
+    };
+    const own = spot && spot.def.presets;
+    if (spot && !own) add('Wie am Ort üblich', spot.def.conditions);
+    for (const p of own || PRESETS) add(p.name, p.c);
+  };
+  showPresets();
   const discBox = $('disciplines'), discButtons = {};
   for (const [key, name, sub] of [['sup', 'SUP', 'Paddel'], ['parawing', 'Parawing', '3,5 m²']]) {
     const b = document.createElement('button');
@@ -471,6 +537,9 @@ function setToggle(name, on) {
 // --- Kamera -----------------------------------------------------------------
 const CAMS = [
   { dist: 9.5, height: 4.4, look: 9, lookY: 0.4 },
+  // Blick fest nach Lee (lee): Die Kamera bleibt in Windrichtung hinter dem Fahrer und dreht in Kurven nicht mit.
+  // So sieht man, wie er vor dem Wind hin- und herfährt und wie die Wellen von hinten durchlaufen.
+  { dist: 11, height: 5.2, look: 12, lookY: 0.3, lee: true },
   { dist: 16, height: 9, look: 12, lookY: 0 },
   { dist: 5.5, height: 2.3, look: 10, lookY: 0.8 },
   { dist: 2.9, height: 1.85, look: 30, lookY: 1.3 }, // Schulterblick auf Augenhöhe: so groß wirken die Wellen vom Brett aus
@@ -487,7 +556,7 @@ function updateCamera(dt) {
   cam.dist += (p.dist - cam.dist) * k; cam.height += (p.height - cam.height) * k;
   cam.look += (p.look - cam.look) * k; cam.lookY += (p.lookY - cam.lookY) * k;
   cam.side += ((p.side || 0) - cam.side) * k;
-  let dh = s.heading - cam.heading;
+  let dh = (p.lee ? 0 : s.heading) - cam.heading;
   dh = Math.atan2(Math.sin(dh), Math.cos(dh));
   cam.heading += dh * Math.min(1, dt * (p.follow || 2.4));
   cam.y += (s.y - cam.y) * Math.min(1, dt * 2.5);
@@ -534,7 +603,7 @@ function updateHud(dt) {
       if (w > 0 && cv.width !== w) { cv.width = w; cv.height = Math.round(w / spot.mapAspect); }
       if (cv.width > 0) spot.drawMap(cv, s, course.track);
       const bear = spot.bearingToFinish(s);
-      $('mapDist').textContent = `Ziel ${de(spot.distanceToFinish(s) / 1000)} km · ${Math.abs(bear) < 3 ? 'voraus' : de(Math.abs(bear), 0) + '° ' + (bear > 0 ? 'rechts' : 'links')}`;
+      $('mapDist').textContent = `Ziel ${de(spot.distanceLeft(s) / 1000)} km · ${Math.abs(bear) < 3 ? 'voraus' : de(Math.abs(bear), 0) + '° ' + (bear > 0 ? 'rechts' : 'links')}`;
       $('mapTime').textContent = clock(course.time);
     }
   }
@@ -732,7 +801,7 @@ function frame(now) {
 
 // Zugriff für Tests in der Konsole
 const debug = {
-  inspect: null, rider, setSpot, toStart, course,
+  inspect: null, rider, setSpot, toStart, jumpTo, course,
   get spot() { return spot; },
   fps: 0, fpsMin: 0, waves, ocean, cond, view, ui, renderer, camera, touch, setQuality,
   get state() { return s; },
@@ -766,4 +835,6 @@ if (location.protocol === 'https:' && /^517[3-5]$/.test(location.port)) {
 }
 restart();
 cam.y = s.y;
+if (SPOTS[params.get('ort')]) setSpot(params.get('ort'));
+if (params.has('auto')) setToggle('auto', true);
 requestAnimationFrame(frame);

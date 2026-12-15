@@ -77,7 +77,9 @@
     background: rgba(120, 20, 10, 0.92); color: #fff; font: 12px/1.35 ui-monospace, Menlo, monospace; white-space: pre-wrap; border-radius: 10px; -webkit-user-select: text; user-select: text; }
   #map { display: none; top: 14px; left: 250px; width: 250px; padding: 8px 10px; }
   body.spot #map { display: block; }
-  #mapCanvas { width: 100%; display: block; border-radius: 6px; }
+  #mapCanvas { width: 100%; display: block; border-radius: 6px; cursor: crosshair; touch-action: none; }
+  #map.miss { border-color: #e2553a; }
+  #mapCredit { font-size: 9.5px; line-height: 1.25; opacity: 0.7; margin-top: 3px; }
   body.spot #status { left: 514px; }
   #btnToStart { display: none; } body.spot #btnToStart { display: block; }
   #result { display: none; }
@@ -126,6 +128,36 @@
     body.touch #fps { bottom: calc(168px + env(safe-area-inset-bottom)); white-space: nowrap; }
   }
 
+  /* Einklappen: Die Anzeige zeigt dann nur Tempo und Ausdauer, die Karte nur die Zeile mit Ziel und Zeit */
+  #hud, #mapRow { cursor: pointer; }
+  .fold { position: absolute; top: 7px; right: 9px; width: 7px; height: 7px; border-right: 1.5px solid var(--dim); border-bottom: 1.5px solid var(--dim); transform: rotate(-135deg); opacity: 0.7; }
+  body.slim .fold { transform: rotate(45deg); top: 4px; }
+  body.slim #hud { width: 158px; }
+  body.slim #hud .x, body.slim #gauges { display: none !important; }
+  body.slim #hud .bar { margin-top: 7px; }
+  body.slim #map { left: 186px; }
+  body.slim.spot #status { left: 450px; }
+  #mapDist::before { content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 5px 2px 1px; border-right: 1.5px solid var(--dim); border-bottom: 1.5px solid var(--dim); transform: rotate(-135deg); }
+  body.mapMin #mapDist::before { transform: rotate(45deg); margin-bottom: 3px; }
+  body.mapMin #mapCanvas, body.mapMin #mapCredit { display: none; }
+  body.mapMin #map { width: auto; min-width: 190px; }
+  body.mapMin #mapRow { margin-top: 0; }
+  #mapRow { gap: 6px; } #mapDist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  body.touch.slim #hud { width: 122px; }
+  body.touch.mapMin #map { min-width: 150px; }
+  @media (orientation: landscape) {
+    body.touch.slim #map { left: calc(138px + env(safe-area-inset-left)); }
+    body.touch.slim.spot #status { left: calc(138px + env(safe-area-inset-left)); top: calc(46px + env(safe-area-inset-top)); }
+  }
+  @media (orientation: portrait) {
+    body.touch.slim #map { left: auto; }
+    /* Anzeige und Karte beide offen: Karte unter die Neu-Taste, damit sie die Anzeige nicht überdeckt */
+    body.touch:not(.slim):not(.mapMin) #map { top: calc(116px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right)); }
+    body.touch.spot:not(.slim):not(.mapMin) #status { top: calc(250px + env(safe-area-inset-top)); left: 150px; }
+    body.touch.slim.spot #status { top: calc(110px + env(safe-area-inset-top)); left: 8px; }
+  }
+  #credit2 { font-size: 10px; line-height: 1.3; color: var(--dim); opacity: 0.8; margin-top: 10px; }
+
   #start.show { display: flex; position: fixed; inset: 0; z-index: 10; align-items: center; justify-content: center; background: rgba(4, 14, 22, 0.55); }
   #start .card { position: static; width: min(340px, 86vw); text-align: center; padding: 18px; }
   #start h1 { margin: 0 0 6px; font-size: 24px; }
@@ -162,17 +194,18 @@
 <body>
 <canvas id="view"></canvas>
 
-<div id="hud" class="panel">
+<div id="hud" class="panel" title="Antippen: Anzeige ein- oder ausklappen">
   <div id="speed">0,0<small>kn</small></div>
-  <div class="row"><span>Strecke nach Lee</span><b id="dist">0 m</b></div>
-  <div class="row"><span>Auf Foil</span><b id="foilTime">0:00</b></div>
-  <div class="row"><span id="startsLabel">Paddle-ups</span><b id="starts">0</b></div>
-  <div class="row"><span>Aufsetzer</span><b id="touches">0</b></div>
-  <div class="row" id="courseRow"><span>Kurs</span><b id="course"></b></div>
-  <div class="label"><span>Ausdauer</span><span id="pumpState"></span></div>
-  <div class="bar"><i id="staminaFill"></i></div>
-  <div class="label"><span>Antritt</span></div>
-  <div class="bar thin"><i id="burstFill"></i></div>
+  <i class="fold"></i>
+  <div class="row x"><span>Strecke nach Lee</span><b id="dist">0 m</b></div>
+  <div class="row x"><span>Auf Foil</span><b id="foilTime">0:00</b></div>
+  <div class="row x"><span id="startsLabel">Paddle-ups</span><b id="starts">0</b></div>
+  <div class="row x"><span>Aufsetzer</span><b id="touches">0</b></div>
+  <div class="row x" id="courseRow"><span>Kurs</span><b id="course"></b></div>
+  <div class="label x"><span>Ausdauer</span><span id="pumpState"></span></div>
+  <div class="bar" title="Ausdauer"><i id="staminaFill"></i></div>
+  <div class="label x"><span>Antritt</span></div>
+  <div class="bar thin x"><i id="burstFill"></i></div>
 </div>
 
 <div id="gauges" class="panel">
@@ -189,8 +222,9 @@
 <div id="status" class="panel"></div>
 
 <div id="map" class="panel">
-  <canvas id="mapCanvas"></canvas>
-  <div class="row"><span id="mapDist"></span><b id="mapTime"></b></div>
+  <canvas id="mapCanvas" title="Antippen: von dort weiterfahren"></canvas>
+  <div class="row" id="mapRow" title="Antippen: Karte ein- oder ausklappen"><span id="mapDist"></span><b id="mapTime"></b></div>
+  <div id="mapCredit"></div>
 </div>
 
 <div id="result">
@@ -229,6 +263,7 @@
     <button id="btnTilt">Neigen: aus</button>
     <button id="btnInvert">Neigung umkehren</button>
   </div>
+  <div id="credit2"></div>
 </details>
 
 <div id="help" class="panel">

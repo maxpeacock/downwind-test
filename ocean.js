@@ -23,8 +23,8 @@ uniform float uExposure;
 
 vec3 skyColor(vec3 d) {
   float y = max(d.y, 0.0);
-  vec3 zen = vec3(0.085, 0.25, 0.60);
-  vec3 hor = vec3(0.56, 0.70, 0.85);
+  vec3 zen = vec3(0.035, 0.15, 0.50);   // klarer Tag: tiefes Blau oben, wenig Dunst am Horizont
+  vec3 hor = vec3(0.40, 0.60, 0.86);
   vec3 c = mix(hor, zen, 1.0 - pow(1.0 - y, 3.5));
   float sd = max(dot(normalize(vec3(d.x, y, d.z)), uSunDir), 0.0);
   c += vec3(1.0, 0.80, 0.58) * (0.16 * pow(sd, 6.0) + 0.45 * pow(sd, 48.0));
@@ -51,8 +51,19 @@ uniform sampler2D uDepthMap;
 uniform vec3 uDepthU;
 uniform vec3 uDepthV;
 uniform vec4 uShoal;
+uniform float uSurfWind;
+// uBreak = (Beiwert der Brechhöhe, Wellenzahl für den Swell, für die Windsee; 0 = einfache Regel mit der Tiefe),
+// uRefr = (Tiefe, ab der die See eindreht, tanh(k * diese Tiefe) für Swell und Windsee, Wellenzahl der Windsee)
+uniform vec3 uBreak;
+uniform vec4 uRefr;
+// Höhe, bei der eine Welle der Wellenzahl k in der Tiefe d bricht (wie breakHeight in waves.js)
+float breakHeight(float k, float d) {
+  d = max(d, 1e-3);
+  return k > 1e-4 ? uBreak.x * tanh(k * d) / k : uBreak.x * d;
+}
 uniform float uSwellSum; // Summe der Swell-Amplituden
-varying vec4 vReef;  // Dämpfung, Brandung, Wassertiefe, Aufsteilen des Swells
+varying vec4 vReef;  // Dämpfung, Brandung, Wassertiefe, Faktor auf den Swell
+varying float vKw;   // Faktor auf die Windsee (Höhenverlust beim Eindrehen)
 varying vec3 vSwell; // Zeiger des Swells (Kamm bei Winkel null, Länge = Größe der Welle im Set), Rückstand je Wellenzahl
 attribute vec2 aSpacing; // Maschenweite radial und quer (m)
 varying vec2 vX0;
@@ -70,17 +81,24 @@ void main() {
   vec3 jac = vec3(0.0);
   float wv = 0.0;
   // Flachwasser, dieselben Formeln wie in waves.js (shoal, breaking, locate)
-  float dep = 99.0, lim = 1.0, ks = 1.0, brk = 0.0, lagK = 0.0, kr = 1.0;
+  float dep = 99.0, lim = 1.0, ks = 1.0, kw = 1.0, brk = 0.0, lagK = 0.0, kr = 1.0;
   if (uShoal.w > 0.0) {
     vec2 duv = vec2(uDepthU.x + dot(uDepthU.yz, x0), uDepthV.x + dot(uDepthV.yz, x0));
     float inside = min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y));
     if (inside > 0.0) {
-      vec2 tx = texture2D(uDepthMap, duv).rg;
+      vec3 tx = texture2D(uDepthMap, duv).rgb;
       float fade = smoothstep(0.0, 0.02, inside);
       dep = mix(40.0, tx.r, fade);
       lagK = tx.g * fade / uShoal.x;
       ks = clamp(0.707 * pow(max(uShoal.x * dep, 1e-3), -0.25), 1.0, 2.0);
-      float sat = length(vec2(uShoal.y * ks, uShoal.z)) / max(0.6 * dep, 1e-3);
+      // schräges Auflaufen: Höhenverlust beim Eindrehen (tx.b = Kosinus des Auflaufwinkels, 1 = senkrecht)
+      float c0 = mix(1.0, tx.b, fade);
+      if (c0 < 0.999) {
+        float s2 = 1.0 - c0 * c0, dd = min(dep, uRefr.x);
+        ks *= sqrt(c0 * inversesqrt(max(1.0 - s2 * tanh(uShoal.x * dd) / uRefr.y, 1e-3)));
+        kw = sqrt(c0 * inversesqrt(max(1.0 - s2 * tanh(uRefr.w * dd) / uRefr.z, 1e-3)));
+      }
+      float sat = length(vec2(uShoal.y * ks, uShoal.z * kw)) / max(0.6 * dep, 1e-3);
       lim = min(1.0, 1.0 / sat);
       brk = smoothstep(0.9, 1.5, sat);
       // über flachem Grund sind die Wellen kürzer und damit steiler
@@ -94,12 +112,12 @@ void main() {
     float th = A.z * (dot(A.xy, x0) + lagK) + uWaveB[i].y;
     sw += A.w * vec2(cos(th), sin(th));
   }
-  float bw = uShoal.w > 0.0 ? smoothstep(0.7, 1.0, (2.0 * length(sw) * ks + 0.4 * uShoal.z) / max(0.78 * dep, 1e-3)) : 0.0;
+  float bw = uShoal.w > 0.0 ? smoothstep(0.7, 1.0, 2.0 * length(sw) * ks / breakHeight(uBreak.y, dep) + uSurfWind * uShoal.z * kw / breakHeight(uBreak.z, dep)) : 0.0;
   float chopS = uChop * (1.0 + 2.0 * bw); // brechende Wellen sind vorn steiler
   for (int i = 0; i < NG; i++) {
     vec4 A = uWaveA[i];
     bool swell = i < NS;
-    A.w *= (swell ? ks : 1.0) * lim;
+    A.w *= (swell ? ks : kw) * lim;
     // Wellen, die in ihrer Laufrichtung kürzer als einige Maschen sind, lässt die Geometrie weg
     float pr = abs(dot(A.xy, rHat));
     float spacing = max(aSpacing.x * pr, aSpacing.y * sqrt(max(1.0 - pr * pr, 0.0)));
@@ -123,6 +141,7 @@ void main() {
   vJac = jac;
   vAux = vec2(sIso, wv);
   vReef = vec4(lim, brk, dep, ks);
+  vKw = kw;
   vSwell = vec3(sw / max(uSwellSum, 1e-3), lagK);
   gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
 }
@@ -190,8 +209,22 @@ varying vec3 vJac;
 varying vec2 vAux;
 varying vec4 vReef;
 varying vec3 vSwell;
+varying float vKw;
 uniform vec4 uShoal;
+uniform float uSurfWind;
+uniform vec3 uBreak;
+// Höhe, bei der eine Welle der Wellenzahl k in der Tiefe d bricht (wie breakHeight in waves.js)
+float breakHeight(float k, float d) {
+  d = max(d, 1e-3);
+  return k > 1e-4 ? uBreak.x * tanh(k * d) / k : uBreak.x * d;
+}
 uniform float uSwellSum;
+// Farbe des Wassers je Spot: Tiefe, Streulicht in den Kämmen, heller Grund (dunkel/hell) und bis in welche Tiefe er durchscheint
+uniform vec3 uWaterDeep;
+uniform vec3 uWaterScat;
+uniform vec3 uReefA;
+uniform vec3 uReefB;
+uniform float uShallowScale;
 ${COMMON}
 
 float hash(vec2 p) {
@@ -218,7 +251,7 @@ void main() {
   for (int i = 0; i < NG; i++) {
     vec4 A = uWaveA[i];
     if (i >= NS && A.z * sMin > 2.43) { var += uWaveB[i].z * lim * lim; break; }
-    A.w *= (i < NS ? vReef.w : 1.0) * lim;
+    A.w *= (i < NS ? vReef.w : vKw) * lim;
     // Was das Netz hier schon fein genug auflöst, kommt interpoliert aus den Netzpunkten
     float wn = clamp(1.2566371 / (A.z * sIso) - 1.0, 0.0, 1.0);
     if (wn >= 1.0) continue;
@@ -285,15 +318,15 @@ void main() {
   float h01 = clamp(vPos.y / max(uHs, 0.2) + 0.5, 0.0, 1.0);
   float back = pow(clamp(dot(V, -uSunDir) * 0.5 + 0.5, 0.0, 1.0), 2.0);
   float thin = pow(1.0 - cosV, 2.0);
-  vec3 deep = vec3(0.006, 0.05, 0.095);
-  vec3 scat = vec3(0.015, 0.20, 0.19);
+  vec3 deep = uWaterDeep;
+  vec3 scat = uWaterScat;
   vec3 body = deep * (0.5 + 0.85 * nl) * (0.8 + 0.4 * h01) + scat * (0.06 + 0.34 * h01 * h01) * (0.35 + 0.5 * nl + 1.6 * back * thin);
 
   // Über flachem Riff und Sand scheint der helle Grund durch: türkis statt dunkelblau
   vec2 wq = vX0 + uOriginMod;
   float patchy = vnoise(wq * 0.5);
-  float shallow = exp(-dep / 3.2);
-  vec3 reefCol = mix(vec3(0.02, 0.24, 0.25), vec3(0.09, 0.46, 0.40), patchy) * (0.5 + 0.7 * nl);
+  float shallow = exp(-dep / uShallowScale);
+  vec3 reefCol = mix(uReefA, uReefB, patchy) * (0.5 + 0.7 * nl);
   body = mix(body, reefCol, shallow * 0.92);
 
   vec3 col = mix(body, refl, fres) + glint;
@@ -309,7 +342,7 @@ void main() {
   // dichtesten und läuft dahinter aus; über dem flachen Riff bleiben Streifen, am Ufer ein Saum.
   if (dep < 30.0 && uShoal.w > 0.0) {
     float set = length(vSwell.xy);
-    float bw = smoothstep(0.7, 1.0, (2.0 * set * uSwellSum * vReef.w + 0.4 * uShoal.z) / max(0.78 * dep, 1e-3));
+    float bw = smoothstep(0.7, 1.0, 2.0 * set * uSwellSum * vReef.w / breakHeight(uBreak.y, dep) + uSurfWind * uShoal.z * vKw / breakHeight(uBreak.z, dep));
     float ph = atan(vSwell.y, vSwell.x);                      // 0 = Kamm, positiv = vor dem Kamm
     float front = ph > 0.0 ? smoothstep(0.9, 0.2, ph) : exp(0.55 * ph);
     float lip = ph > -0.15 ? smoothstep(0.75, 0.25, ph) : 0.0; // geschlossene weiße Front
@@ -361,7 +394,7 @@ void main() {
 
   // Dunst zum Horizont
   vec3 fogCol = skyColor(normalize(vec3(-V.x, 0.0, -V.z)));
-  float fog = 1.0 - exp(-pow(dist / 3200.0, 2.0));
+  float fog = 1.0 - exp(-pow(dist / 5500.0, 2.0));
   col = mix(col, fogCol, fog);
 
   gl_FragColor = vec4(toScreen(col), 1.0);
@@ -452,13 +485,16 @@ function buildOceanGeometry(M = MESH_SEGMENTS, farK = MESH_FAR_K) {
   return g;
 }
 
+// Farbe des Wassers ohne Vorgabe eines Spots: tiefblauer Pazifik, türkis über hellem Grund
+const WATER = { deep: [0.006, 0.05, 0.095], scat: [0.015, 0.20, 0.19], reefA: [0.02, 0.24, 0.25], reefB: [0.09, 0.46, 0.40], shallow: 3.2 };
+
 export function createOcean(waves) {
   const sunDir = new THREE.Vector3(0, 1, 0);
   const shared = {
     uSunDir: { value: sunDir },
     uExposure: { value: 1.0 },
   };
-  const deepTex = new THREE.DataTexture(new Uint16Array([THREE.DataUtils.toHalfFloat(40), 0]), 1, 1, THREE.RGFormat, THREE.HalfFloatType);
+  const deepTex = new THREE.DataTexture(new Uint16Array([THREE.DataUtils.toHalfFloat(40), 0, THREE.DataUtils.toHalfFloat(1), 0]), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType);
   deepTex.needsUpdate = true;
   const uniforms = {
     ...shared,
@@ -482,6 +518,10 @@ export function createOcean(waves) {
     uDepthU: { value: new THREE.Vector3() },
     uDepthV: { value: new THREE.Vector3() },
     uShoal: { value: new THREE.Vector4(0.04, 0.6, 1, 0) },
+    uSurfWind: { value: 0.4 },
+    uBreak: { value: new THREE.Vector3(0.78, 0, 0) }, uRefr: { value: new THREE.Vector4(6, 1, 1, 0.17) },
+    uWaterDeep: { value: new THREE.Vector3(...WATER.deep) }, uWaterScat: { value: new THREE.Vector3(...WATER.scat) },
+    uReefA: { value: new THREE.Vector3(...WATER.reefA) }, uReefB: { value: new THREE.Vector3(...WATER.reefB) }, uShallowScale: { value: WATER.shallow },
     uSwellSum: { value: 0.3 },
   };
   let reef = null; // Tiefenkarte des Spots: { tex, u: [u0, ux, uz], v: [v0, vx, vz] }
@@ -597,6 +637,12 @@ export function createOcean(waves) {
     // Je Bild: Phasen auf den Fahrer beziehen, damit der Shader mit kleinen Zahlen rechnet
     // Riff eines Spots ein- oder ausschalten (null = überall tiefes Wasser)
     setReef(r) { reef = r; },
+    // Farbe des Wassers eines Spots (null = Vorgabe)
+    setWater(w) {
+      const c = { ...WATER, ...(w || {}) };
+      uniforms.uWaterDeep.value.set(...c.deep); uniforms.uWaterScat.value.set(...c.scat);
+      uniforms.uReefA.value.set(...c.reefA); uniforms.uReefB.value.set(...c.reefB); uniforms.uShallowScale.value = c.shallow;
+    },
     update(ox, oz, t) {
       waves.updatePhases(ox, oz, t);
       if (reef && reef.tex) {
@@ -604,6 +650,9 @@ export function createOcean(waves) {
         uniforms.uDepthU.value.set(reef.u[0] + reef.u[1] * ox + reef.u[2] * oz, reef.u[1], reef.u[2]);
         uniforms.uDepthV.value.set(reef.v[0] + reef.v[1] * ox + reef.v[2] * oz, reef.v[1], reef.v[2]);
         uniforms.uShoal.value.set(waves.kSwell, waves.hsSwell, waves.stats.hsWind, 1);
+        uniforms.uSurfWind.value = waves.surfWind;
+        if (waves.kamphuis) uniforms.uBreak.value.set(0.645, waves.kSwell, waves.kPeak); else uniforms.uBreak.value.set(0.78, 0, 0);
+        uniforms.uRefr.value.set(waves.refDepth, Math.tanh(waves.kSwell * waves.refDepth), Math.tanh(waves.kPeak * waves.refDepth), waves.kPeak);
         uniforms.uSwellSum.value = waves.swellSum;
       } else uniforms.uShoal.value.w = 0;
       uniforms.uChop.value = waves.chop;

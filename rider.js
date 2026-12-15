@@ -187,7 +187,7 @@ export function createRider() {
     joint.copy(root).addScaledVector(q1, l1 * cosA).addScaledVector(q2, l1 * sinA);
   }
 
-  let crouchS = 0.25, wingS = 0, strokeS = 0, pumpS = 0, leanS = 0, tAnim = 0, twoS = 0, selS = 1, handPick = 1;
+  let crouchS = 0.25, wingS = 0, strokeS = 0, pumpS = 0, leanS = 0, tAnim = 0, twoS = 0, selS = 1, handPick = 1, carveK = 0;
   const a0 = v(), barMid = v();
   // Der Körper folgt dem Brett nicht starr: Federn lassen ihn bei Stößen, Beschleunigung und
   // Kurvenwechseln nachgeben und zurückschwingen.
@@ -253,7 +253,7 @@ export function createRider() {
       hipOut = up * up * (3 - 2 * up) * (1 - down * down * (3 - 2 * down));
     }
     const thH = 0.78 + 0.2 * strokeS - 0.08 * leanS + 0.03 * act * drift(t, 0.7, 1.3, 2.1, 0.3) + 0.15 * strokeS * pull;
-    const thS = 1.02 + 0.32 * strokeS - 0.22 * leanS + 0.07 * act * drift(t, 0.6, 1.1, 1.9, 2.0) + 0.58 * strokeS * pull + 0.06 * pumpS * Math.sin(ph + 0.5);
+    const thS = 1.02 + 0.32 * strokeS - 0.36 * leanS + 0.07 * act * drift(t, 0.6, 1.1, 1.9, 2.0) + 0.58 * strokeS * pull + 0.06 * pumpS * Math.sin(ph + 0.5);
     fH.set(Math.cos(thH), 0, -Math.sin(thH)); lH.set(-Math.sin(thH), 0, -Math.cos(thH));
     fS.set(Math.cos(thS), 0, -Math.sin(thS)); lS.set(-Math.sin(thS), 0, -Math.cos(thS));
 
@@ -302,9 +302,9 @@ export function createRider() {
       tipS.set(tx, gripS.y - Math.sqrt(Math.max(PADDLE_LEN * PADDLE_LEN - hd * hd, 0.2)), tz);
     }
     // Oberkörper: in der Hocke nach vorn gebeugt, in Kurven zur Innenseite, beim Paddeln zum Griff hin
-    J.neck.copy(J.hip).addScaledVector(fS, 0.04 + 0.24 * c * (1 - 0.7 * Math.min(carveOut, 1)) + 0.02 * carveOut + 0.05 * carveIn + 0.09 * pumpS * Math.sin(ph + 0.9));
+    J.neck.copy(J.hip).addScaledVector(fS, 0.04 + 0.24 * c * (1 - 0.7 * Math.min(carveOut, 1)) * (1 - 0.5 * Math.min(carveIn, 1)) + 0.02 * carveOut + 0.02 * carveIn + 0.09 * pumpS * Math.sin(ph + 0.9));
     J.neck.y += D.torso * (1 - 0.16 * c * (1 - 0.7 * Math.min(carveOut, 1))) + 0.005 * Math.sin(t * 1.7);
-    J.neck.x += 0.1 * carveIn + sp.x + 0.016 * act * drift(t, 0.8, 1.5, 2.6, 5.0);
+    J.neck.x += 0.04 * carveIn + sp.x + 0.016 * act * drift(t, 0.8, 1.5, 2.6, 5.0);
     J.neck.z += sp.z + 0.02 * act * drift(t, 0.7, 1.6, 2.4, 1.3);
     if (o.tool === 'paddle' && strokeS > 0.01) {
       // Stirn hinter den Griff: Hals ein Stück unter und hinter der oberen Hand, am Ende des Rumpfs.
@@ -326,25 +326,56 @@ export function createRider() {
     poleKB.copy(dirFootB).addScaledVector(fH, 0.4); poleKB.y = 0.15;
     ik2(J.hipB, J.ankB, D.thigh, D.shin, poleKB, J.kneeB, reach);
 
-    // Hände in Grundhaltung: Arme locker zum Ausbalancieren. In Kurven sinkt der innere Arm, der äußere
-    // hebt sich; beim Pumpen schwingen beide mit.
-    const swing = 0.2 * pumpS * Math.sin(ph + 1.3);
-    const open = 0.16 * Math.abs(leanS) + 0.05 * (o.afloat ? 1 : 0);
-    J.haF.copy(J.shF).addScaledVector(fS, 0.16 + 0.04 * act * drift(t, 1.0, 1.8, 2.7, 0.9)).addScaledVector(lS, 0.16 + open);
-    J.haF.y += -0.38 + 0.12 * carveIn - 0.2 * carveOut + swing + 0.05 * act * drift(t, 0.9, 1.6, 2.5, 3.1) - 0.5 * sp.y;
-    J.haB.copy(J.shB).addScaledVector(fS, 0.14 + 0.04 * act * drift(t, 1.1, 1.7, 2.8, 2.2)).addScaledVector(lS, -0.14 - open);
-    J.haB.y += -0.38 - 0.22 * carveIn + 0.1 * carveOut + swing + 0.05 * act * drift(t, 0.8, 1.5, 2.3, 4.4) - 0.5 * sp.y;
+    // Hände in Grundhaltung (ohne Paddel oder Stange): Die Arme hängen gestreckt herab, nicht angewinkelt
+    // (Vorgabe des Nutzers), und spreizen sich in Kurven etwas ab. Beim Pumpen arbeiten die Beine; die
+    // Arme schwingen kaum mit und gehen nur ein wenig weiter nach außen.
+    const swing = 0.04 * pumpS * Math.sin(ph + 1.3);
+    const calm = 1 - 0.7 * pumpS;                       // wie stark die Hände dem Auf und Ab nachfedern
+    // Ziel ist die Handfläche; das Handgelenk sitzt 7 cm davor, erst damit ist der Arm wirklich gestreckt
+    const armLen = (D.upper + D.fore) * 0.985 + 0.07;
+    const open = 0.12 + 0.07 * pumpS + 0.05 * (o.afloat ? 1 : 0) + 0.45 * Math.min(Math.abs(leanS), 1);
+    a1.set(0, -1, 0).addScaledVector(lS, open + 0.04 * act * drift(t, 0.9, 1.6, 2.5, 3.1))
+      .addScaledVector(fS, 0.1 + 1.2 * swing + 0.05 * act * drift(t, 1.0, 1.8, 2.7, 0.9)).normalize();
+    J.haF.copy(J.shF).addScaledVector(a1, armLen);
+    a1.set(0, -1, 0).addScaledVector(lS, -open - 0.04 * act * drift(t, 0.8, 1.5, 2.3, 4.4))
+      .addScaledVector(fS, 0.08 - 1.2 * swing + 0.05 * act * drift(t, 1.1, 1.7, 2.8, 2.2)).normalize();
+    J.haB.copy(J.shB).addScaledVector(a1, armLen);
 
+    const GRIP_WIDE = 0.66;   // Abstand der Hände am Paddel in Ruhe (m)
     paddle.visible = o.tool === 'paddle';
     if (paddle.visible) {
       // Ruhehaltung wie auf echten Aufnahmen: Arme hängen locker, das Paddel liegt fast waagerecht auf
       // Hüfthöhe. Vordere Hand am Griff, hintere am Schaft, das Blatt zeigt nach hinten zur Brustseite.
       // In der Kurve zur Brustseite senkt sich das Blatt als Stütze zum Wasser, zur Fersenseite hebt es sich.
-      gripI.copy(J.shF).addScaledVector(fS, 0.27 + 0.06 * carveOut);
-      gripI.y += -0.39 + 0.1 * carveIn + 0.14 * carveOut + 0.6 * swing + 0.025 * act * drift(t, 0.9, 1.6, 2.5, 3.1) - 0.4 * sp.y;
+      gripI.copy(J.shF).addScaledVector(fS, 0.27 + 0.1 * pumpS);     // beim Pumpen weiter vom Körper weg
+      gripI.y += -0.39 + 0.03 * pumpS + 0.6 * swing + 0.025 * act * drift(t, 0.9, 1.6, 2.5, 3.1) - 0.4 * calm * sp.y;
       gripI.z += 0.02 * act * drift(t, 0.8, 1.4, 2.2, 0.5);
-      pdI.set(0.62 + 0.2 * carveIn + 0.04 * act * drift(t, 0.5, 1.2, 2.0, 1.9),
-        -0.04 - 0.4 * carveIn + 0.12 * carveOut + 0.5 * swing + 0.05 * act * drift(t, 0.6, 1.3, 2.1, 5.2), 0.86).normalize();
+      pdI.set(0.62 + 0.04 * act * drift(t, 0.5, 1.2, 2.0, 1.9), -0.04 + 0.5 * swing + 0.05 * act * drift(t, 0.6, 1.3, 2.1, 5.2), 0.86).normalize();
+      // In der Kurve wird das Paddel zur Stütze: Das Blatt geht auf der Innenseite zum Wasser, der Arm am
+      // Schaft streckt sich, die Griffhand kommt vor die Brust; das Blatt liegt hinten außen.
+      // Zur Fersenseite bleibt das Paddel waagerecht über dem Wasser, auch in der harten Kurve (Vorgabe des
+      // Nutzers: nicht aufstellen); das Brett kippt darunter weg.
+      // Weil das Brett schräg liegt, ist das Wasser auf der Innenseite näher: yw(x) ist seine Höhe am Brett.
+      const bankA = clamp(leanS * 0.6, -0.75, 0.75), sb = Math.sin(bankA), cb = Math.cos(bankA);
+      // Richtung vom Griff aus, in der die Blattspitze bei fester Paddellänge gerade die Wasserlinie trifft
+      // (dip = wie tief sie eintaucht); hx, hz ist die Richtung in der Brettebene.
+      const aim = (g, hx, hz, dip, out) => {
+        const hl = Math.hypot(hx, hz); hx /= hl; hz /= hl;
+        const B = -sb * PADDLE_LEN * hx / cb, R = Math.hypot(PADDLE_LEN, B);
+        const C = (Math.max(o.waterY, -0.95) + sb * g.x) / cb - dip - g.y;
+        const el = clamp(Math.asin(clamp(C / R, -1, 1)) - Math.atan2(B, PADDLE_LEN), -1.25, -0.12);
+        return out.set(Math.cos(el) * hx, Math.sin(el), Math.cos(el) * hz);
+      };
+      const kIn = clamp((carveIn - 0.15) / 0.6, 0, 1);
+      const kLift = clamp(carveOut / 0.4, 0, 1);
+      carveK = kIn * (1 - strokeS);
+      gripI.addScaledVector(fS, 0.05 * kLift); gripI.y += 0.05 * kLift;
+      pdI.y += Math.min(sb, 0) * pdI.x / cb; pdI.normalize();
+      if (kIn > 0) {
+        a1.copy(J.shF).addScaledVector(fS, 0.3); a1.y -= 0.14;                       // Griff vor der Brust
+        aim(a1, 0.75, 0.66, 0.05, a2);                                               // Blatt hinten außen am Wasser
+        gripI.lerp(a1, kIn); pdI.lerp(a2, kIn).normalize();
+      }
       tipI.copy(gripI).addScaledVector(pdI, PADDLE_LEN);
       grip.lerpVectors(gripI, gripS, strokeS);
       tip.lerpVectors(tipI, tipS, strokeS);
@@ -366,8 +397,8 @@ export function createRider() {
       handleAxis.copy(bladeW);
       J.haF.copy(grip).addScaledVector(pd, 0.02);                // vordere Hand oben am Griff
       // hintere Hand tiefer am Schaft; im Schlag gleitet sie dorthin, wo der gestreckte Arm hinreicht
-      const along = Math.min(Math.max(a1.subVectors(J.shB, grip).dot(pd), 0.5), 0.85);
-      J.haB.copy(grip).addScaledVector(pd, 0.56 + (along - 0.56) * strokeS);
+      const along = Math.min(Math.max(a1.subVectors(J.shB, grip).dot(pd), 0.58), 0.9);
+      J.haB.copy(grip).addScaledVector(pd, GRIP_WIDE + (along - GRIP_WIDE) * Math.max(strokeS, carveK));
     }
     let holdF = 0, holdB = 0;
     if (wingS > 0.02 && o.wingDir) {
@@ -400,10 +431,17 @@ export function createRider() {
       gripF = Math.max(gripF * (1 - wingS), holdF); gripB = Math.max(gripB * (1 - wingS), holdB);
       gripAmount = Math.max(gripF, gripB);
     }
+    // Freie, hängende Arme knicken, wenn überhaupt, nach hinten ein, nicht seitlich nach außen
+    const freeF = paddle.visible ? 0 : 1 - holdF, freeB = paddle.visible ? 0 : 1 - holdB;
     poleEF.set(0, -1, 0).addScaledVector(lS, 0.5).addScaledVector(fS, -0.3);
-    if (paddle.visible) poleEF.lerp(a2.set(-0.85, 0.35, -0.1), strokeS);
+    poleEF.lerp(a2.copy(fS).multiplyScalar(-1).addScaledVector(lS, 0.2).setY(-0.2), freeF);
+    if (paddle.visible) {
+      poleEF.lerp(a2.copy(lS).multiplyScalar(0.9).addScaledVector(fS, 0.1).setY(0.15), carveK);
+      poleEF.lerp(a2.set(-0.85, 0.35, -0.1), strokeS);
+    }
     tgt.copy(J.haF); ik2(J.shF, tgt, D.upper, D.fore, poleEF, J.elF, J.haF);
     poleEB.set(0, -1, 0).addScaledVector(lS, -0.5).addScaledVector(fS, -0.3);
+    poleEB.lerp(a2.copy(fS).multiplyScalar(-1).addScaledVector(lS, -0.2).setY(-0.2), freeB);
     if (paddle.visible) poleEB.lerp(a2.set(0.55, -0.8, 0.15), strokeS);
     tgt.copy(J.haB); ik2(J.shB, tgt, D.upper, D.fore, poleEB, J.elB, J.haB);
     // Wo die Stange des Parawings sitzt: bei den Händen, die sie halten

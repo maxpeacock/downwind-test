@@ -85,6 +85,14 @@ export class WaveField {
     // Rückstand des Swells über flachem Grund als Phasenwinkel (siehe spot.js); null = keiner
     this.lagAt = null;
     this.kSwell = 0.04; this.hsSwell = 0.6; this.swellSum = 0.3;
+    this.surfWind = 0.4;   // Anteil der Windsee an der Höhe, ab der eine Welle über flachem Grund bricht (je Spot)
+    // Brechregel und schräges Auflaufen (je Spot, siehe shoal und breaking):
+    this.kamphuis = false; // false: bricht bei Höhe = 0,78 * Tiefe; true: Brechhöhe nach Kamphuis (1991)
+    this.incAt = null;     // Kosinus des Winkels, unter dem die See auf das Ufer zuläuft (1 = senkrecht), als Funktion des Orts
+    // Ab dieser Tiefe zum Ufer hin dreht die See ein und verliert dabei Höhe (m). Mit 6 m behält sie auf der
+    // Strecke (5 bis 10 m tief) ihre volle Höhe und wird erst zum Strand hin kleiner.
+    this.refDepth = 6;
+    this.kPeak = 0.17;     // Wellenzahl der Windsee an der Spitze des Spektrums
     this.stats = {};
     this.configure(DEFAULT_CONDITIONS);
   }
@@ -189,7 +197,7 @@ export class WaveField {
       if (i < NG) { wVar += e * this.omega[i] * this.omega[i]; mssGeo += e * this.k[i] * this.k[i]; }
     }
     const kp = (wp * wp) / G;
-    this.kSwell = (wS * wS) / G; this.hsSwell = c.swellH;
+    this.kSwell = (wS * wS) / G; this.hsSwell = c.swellH; this.kPeak = kp;
     this.swellSum = 0; for (let j = 0; j < NS; j++) this.swellSum += this.amp[j];
     this.stats = {
       windMs: U,
@@ -241,25 +249,45 @@ export class WaveField {
   }
 
   // Flachwasser: wie der Grund die Wellen in der Wassertiefe d verändert.
-  //  ks  = Aufsteilen des Swells (lange Wellen werden über flachem Grund höher),
+  //  ks  = Faktor auf den Swell: Aufsteilen (lange Wellen werden über flachem Grund höher) mal Höhenverlust
+  //        beim Eindrehen,
+  //  kw  = Faktor auf die Windsee: Höhenverlust beim Eindrehen,
   //  lim = Dämpfung aller Wellen, sobald sie höher wären, als das Wasser tragen kann (sie brechen),
   //  brk = wie nah die See dort an dieser Grenze ist (0 = frei, 1 = Brandung).
+  // cos0 ist der Kosinus des Winkels zwischen Laufrichtung und der Senkrechten aufs Ufer. Läuft die See
+  // schräg auf, dreht sie zum Ufer ein (Snellius) und ihre Kämme ziehen sich in die Länge: Die Höhe sinkt
+  // um sqrt(cos0 / cos(Winkel in der Tiefe d)). Gerechnet wird ab der Tiefe refDepth zum Ufer hin.
   // Der Shader rechnet dieselben Formeln (ocean.js), damit Bild und Physik übereinstimmen.
-  shoal(d, o) {
-    const ks = Math.min(Math.max(0.707 * Math.pow(Math.max(this.kSwell * d, 1e-3), -0.25), 1), 2);
-    const hsLoc = Math.hypot(this.hsSwell * ks, this.stats.hsWind);
+  shoal(d, o, cos0 = 1) {
+    let ks = Math.min(Math.max(0.707 * Math.pow(Math.max(this.kSwell * d, 1e-3), -0.25), 1), 2), kw = 1;
+    if (cos0 < 0.999) {
+      const s2 = 1 - cos0 * cos0, dd = Math.min(d, this.refDepth);
+      const turn = (k) => Math.sqrt(cos0 / Math.sqrt(Math.max(1 - s2 * Math.tanh(k * dd) / Math.tanh(k * this.refDepth), 1e-3)));
+      ks *= turn(this.kSwell); kw = turn(this.kPeak);
+    }
+    const hsLoc = Math.hypot(this.hsSwell * ks, this.stats.hsWind * kw);
     const sat = hsLoc / Math.max(0.6 * d, 1e-3);
     const u = Math.min(Math.max((sat - 0.9) / 0.6, 0), 1);
-    o.ks = ks; o.lim = Math.min(1, 1 / sat); o.brk = u * u * (3 - 2 * u); o.depth = d;
+    o.ks = ks; o.kw = kw; o.lim = Math.min(1, 1 / sat); o.brk = u * u * (3 - 2 * u); o.depth = d;
     return o;
+  }
+
+  // Höhe, bei der eine Welle mit Wellenzahl k (im Tiefen) in der Wassertiefe d bricht.
+  // Einfache Regel: 0,78 * Tiefe. Nach Kamphuis (1991, für Seegang): 0,095 * e^(4 * Strandneigung) *
+  // Wellenlänge * tanh(k d); mit flachem Strand (Neigung um 0,02) und der Wellenlänge aus der Periode
+  // wird daraus 0,645 * tanh(k d) / k. Für sehr flaches Wasser sind das 0,645 * Tiefe.
+  breakHeight(k, d) {
+    return this.kamphuis ? 0.645 * Math.tanh(k * d) / k : 0.78 * d;
   }
 
   // Bricht die Welle, die gerade über diesen Ort läuft? re/im: Summe der Swell-Anteile als Zeiger (ohne
   // Flachwasser-Faktoren). Ihre Länge sagt, wie groß die Welle im Set gerade ist; große Wellen brechen
-  // weiter draußen als kleine. Der Shader rechnet dasselbe.
+  // weiter draußen als kleine. Swell und Windsee werden je an ihrer eigenen Brechhöhe gemessen.
+  // Der Shader rechnet dasselbe.
   breaking(re, im, sh) {
-    const hw = 2 * Math.hypot(re, im) * sh.ks + 0.4 * this.stats.hsWind;
-    const u = Math.min(Math.max((hw / Math.max(0.78 * sh.depth, 1e-3) - 0.7) / 0.3, 0), 1);
+    const d = Math.max(sh.depth, 1e-3);
+    const r = (2 * Math.hypot(re, im) * sh.ks) / this.breakHeight(this.kSwell, d) + (this.surfWind * this.stats.hsWind * sh.kw) / this.breakHeight(this.kPeak, d);
+    const u = Math.min(Math.max((r - 0.7) / 0.3, 0), 1);
     return u * u * (3 - 2 * u);
   }
 
@@ -269,11 +297,11 @@ export class WaveField {
   locate(x, z, t, out, iterations = 4) {
     const { dx, dz, k, amp, omega, phi } = this;
     const Q = this.chop;
-    const reef = this.depthAt, lagAt = this.lagAt;
+    const reef = this.depthAt, lagAt = this.lagAt, incAt = this.incAt;
     let fS = 1, fW = 1, lagK = 0, qS = Q; // Faktoren auf Swell und Windsee, Rückstand je Wellenzahl, Zuspitzung des Swells
     let x0 = x, z0 = z, re = 0, im = 0;
     const flat = () => {
-      this.shoal(reef(x0, z0), SH); fS = SH.ks * SH.lim; fW = SH.lim;
+      this.shoal(reef(x0, z0), SH, incAt ? incAt(x0, z0) : 1); fS = SH.ks * SH.lim; fW = SH.kw * SH.lim;
       lagK = lagAt ? lagAt(x0, z0) / this.kSwell : 0;
     };
     for (let it = 0; it < iterations; it++) {
@@ -327,7 +355,7 @@ export class WaveField {
     let fS = 1, fW = 1;
     let lagK = 0;
     if (this.depthAt) {
-      this.shoal(this.depthAt(x0, z0), SH); fS = SH.ks * SH.lim; fW = SH.lim;
+      this.shoal(this.depthAt(x0, z0), SH, this.incAt ? this.incAt(x0, z0) : 1); fS = SH.ks * SH.lim; fW = SH.kw * SH.lim;
       if (this.lagAt) lagK = this.lagAt(x0, z0) / this.kSwell;
     }
     for (let i = 0; i < NG; i++) {
